@@ -15,18 +15,12 @@ android {
         versionName = "1.0.0"
     }
 
-    signingConfigs {
-        // Personal project: sign the release build with the debug key so the
-        // APK from GitHub Releases installs directly without a keystore.
-        getByName("release") {
-            initWith(getByName("debug"))
-        }
-    }
-
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            // Personal project: sign with the debug key so the APK from
+            // GitHub Releases installs directly without a keystore.
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
