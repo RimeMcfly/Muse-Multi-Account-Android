@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Low-saturation gray-blue, matching the desktop app. -->
+    <color name="rail_background">#E8EBEF</color>
+    <color name="rail_divider">#C9D1DB</color>
+    <color name="rail_text">#3D4856</color>
+    <color name="avatar_background">#8FA3B8</color>
+    <color name="avatar_selected_ring">#5B7A99</color>
+    <color name="icon_background">#F2F4F7</color>
+</resources>

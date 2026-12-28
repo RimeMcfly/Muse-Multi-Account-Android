@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="rail_background">#23272E</color>
+    <color name="rail_divider">#3A414C</color>
+    <color name="rail_text">#C7D0DB</color>
+    <color name="avatar_background">#5C6B7D</color>
+    <color name="avatar_selected_ring">#8FA9C4</color>
+    <color name="icon_background">#F2F4F7</color>
+</resources>
