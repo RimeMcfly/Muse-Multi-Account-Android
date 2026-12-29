@@ -12,6 +12,7 @@ object ControlSettings {
     private const val KEY_CONFIRM = "confirm_each"
     private const val KEY_TOKEN = "token"
     private const val KEY_SHOW_AVATAR = "show_user_avatar"
+    private const val KEY_PROXY = "local_proxy"
 
     @Volatile var allowControl: Boolean = false
         private set
@@ -21,6 +22,9 @@ object ControlSettings {
         private set
     @Volatile var token: String = ""
         private set
+    /** Optional local proxy "host:port" for the WebViews; empty = system default. */
+    @Volatile var proxy: String = ""
+        private set
 
     private lateinit var prefs: SharedPreferences
 
@@ -29,6 +33,7 @@ object ControlSettings {
         allowControl = prefs.getBoolean(KEY_ALLOW, false)
         confirmEach = prefs.getBoolean(KEY_CONFIRM, false)
         showUserAvatar = prefs.getBoolean(KEY_SHOW_AVATAR, true)
+        proxy = prefs.getString(KEY_PROXY, "") ?: ""
         token = prefs.getString(KEY_TOKEN, null) ?: newToken().also {
             prefs.edit().putString(KEY_TOKEN, it).apply()
         }
@@ -47,6 +52,11 @@ object ControlSettings {
     fun setShowUserAvatar(value: Boolean) {
         showUserAvatar = value
         prefs.edit().putBoolean(KEY_SHOW_AVATAR, value).apply()
+    }
+
+    fun setProxy(value: String) {
+        proxy = value.trim()
+        prefs.edit().putString(KEY_PROXY, proxy).apply()
     }
 
     fun rotateToken(): String {

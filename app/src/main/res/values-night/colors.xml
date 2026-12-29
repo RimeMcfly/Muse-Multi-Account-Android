@@ -1,13 +1,29 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="rail_background">#23272E</color>
-    <color name="rail_divider">#3A414C</color>
-    <color name="rail_text">#C7D0DB</color>
-    <color name="avatar_background">#5C6B7D</color>
-    <color name="avatar_selected_ring">#8FA9C4</color>
-    <color name="icon_background">#F2F4F7</color>
-    <color name="panel_background">#1B1F25</color>
-    <color name="card_background">#262C35</color>
-    <color name="status_on">#6FBF8F</color>
-    <color name="status_off">#6B7684</color>
+    <!-- Same palette as the desktop app (dark). -->
+    <color name="app_bg">#202124</color>
+    <color name="rail_bg">#24262A</color>
+    <color name="card_bg">#2B2D31</color>
+    <color name="border_color">#3A3D42</color>
+    <color name="text_color">#E8EAED</color>
+    <color name="muted_color">#A8ADB5</color>
+    <color name="button_bg">#303338</color>
+    <color name="button_hover">#383B41</color>
+    <color name="primary_color">#41627F</color>
+    <color name="active_color">#7D9DB8</color>
+    <color name="avatar_bg_1">#46515E</color>
+    <color name="avatar_bg_2">#4D5A52</color>
+    <color name="avatar_bg_3">#5D5258</color>
+    <color name="status_on">#5F8A6A</color>
+    <color name="status_off">#8A8F98</color>
+    <color name="danger_color">#C08A8A</color>
+    <!-- Legacy names kept in sync. -->
+    <color name="rail_background">#24262A</color>
+    <color name="rail_divider">#3A3D42</color>
+    <color name="rail_text">#E8EAED</color>
+    <color name="avatar_background">#46515E</color>
+    <color name="avatar_selected_ring">#7D9DB8</color>
+    <color name="icon_background">#303338</color>
+    <color name="panel_background">#202124</color>
+    <color name="card_background">#2B2D31</color>
 </resources>

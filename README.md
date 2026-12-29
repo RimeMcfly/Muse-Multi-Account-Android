@@ -117,6 +117,21 @@ Safety / 安全：
   Replace it any time with "更换令牌".
   令牌就是连接密码，没有它谁都连不上。随时可点「更换令牌」换掉。
 
+## Page won't load / 网页打不开
+
+If muse.ai does not load (the app retries a few times, then shows its own
+error page), the usual cause is a proxy / VPN that does not cover this app.
+Add "Muse 多账号安卓版" to your proxy / VPN app list, or open Settings in
+the app and fill in "本机代理" (local proxy) with your proxy's host:port,
+for example `127.0.0.1:7890`. Clearing it restores the system default. The
+proxy setting applies to every account page in the app.
+
+如果 muse.ai 打不开（软件会自动重试几次，仍不行会显示软件内的错误页），
+最常见原因是代理 / VPN 没有包含这个软件。把「Muse 多账号安卓版」加入
+代理 / VPN 的应用列表，或者打开软件「设置」，在「本机代理」里填代理的
+host:port，例如 `127.0.0.1:7890`。清空则恢复系统默认。代理设置对软件里
+所有账号页面生效。
+
 ## Known limitations / 已知限制
 
 - Account isolation needs a WebView with multi-profile support (AndroidX
@@ -137,10 +152,11 @@ Safety / 安全：
   手机控制需要开启无障碍服务，截图需要 Android 11 或更高版本。服务随软件
   进程运行，使用时保持软件打开；如果手机杀后台很厉害，把本软件加入电池
   优化白名单。
-- This is a WebView wrapper around muse.ai, not the official Muse app; page
-  behavior follows the mobile web version.
-  这是 muse.ai 的 WebView 套壳，不是 Muse 官方应用；页面表现以移动网页版
-  为准。
+- This is a WebView wrapper around muse.ai, not the official Muse app. It
+  uses a desktop Chrome user agent, so the page looks like the desktop web
+  version.
+  这是 muse.ai 的 WebView 套壳，不是 Muse 官方应用；它用桌面版 Chrome
+  的标识打开页面，所以页面和电脑端网页版一致。
 - The release APK is debug-signed for easy personal installation. If you fork
   this for wider distribution, sign it with your own release key.
   发布 APK 用 debug 签名，方便个人直接安装。如需分发，请换自己的正式签名。

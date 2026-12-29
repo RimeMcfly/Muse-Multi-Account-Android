@@ -9,15 +9,18 @@ import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -32,6 +35,7 @@ import android.webkit.CookieManager
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -45,6 +49,8 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.webkit.ProfileStore
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -54,6 +60,7 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
+import java.util.concurrent.Executor
 import kotlin.concurrent.thread
 
 /**
@@ -86,8 +93,8 @@ class MainActivity : Activity() {
             mainHandler.postDelayed(this, 30_000)
         }
     }
-    private lateinit var backButton: TextView
-    private lateinit var forwardButton: TextView
+    private lateinit var backButton: View
+    private lateinit var forwardButton: View
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingPermissionRequest: PermissionRequest? = null
@@ -98,6 +105,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ControlSettings.init(this)
+        applyProxy(ControlSettings.proxy)
         McpServer.confirmHandler = { action -> confirmControlAction(action) }
         McpServer.start(this)
         loadAccounts()
@@ -129,78 +137,118 @@ class MainActivity : Activity() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
+    private fun roundedBg(colorRes: Int, radiusDp: Int, strokeRes: Int? = null): GradientDrawable =
+        GradientDrawable().apply {
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(getColor(colorRes))
+            if (strokeRes != null) setStroke(dp(1), getColor(strokeRes))
+        }
+
+    private fun circleBg(colorRes: Int, strokeRes: Int? = null, strokeDp: Int = 1): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(getColor(colorRes))
+            if (strokeRes != null) setStroke(dp(strokeDp), getColor(strokeRes))
+        }
+
     private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(getColor(R.color.rail_background))
+            setBackgroundColor(getColor(R.color.app_bg))
         }
 
+        // Rail: 76dp wide, 12dp vertical padding, 10dp gaps, 1dp right
+        // border — same metrics as the desktop app.
         val rail = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(dp(72), ViewGroup.LayoutParams.MATCH_PARENT)
-            setPadding(dp(6), dp(10), dp(6), dp(10))
+            gravity = Gravity.CENTER_HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(dp(76), ViewGroup.LayoutParams.MATCH_PARENT)
+            setPadding(0, dp(12), 0, dp(12))
+            setBackgroundColor(getColor(R.color.rail_bg))
         }
 
-        val scroll = ScrollView(this).apply {
+        val scroll = CappedScrollView(this, dp(340)).apply {
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             )
             isVerticalScrollBarEnabled = false
         }
-        railList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        railList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
         scroll.addView(railList)
         rail.addView(scroll)
 
-        rail.addView(railButton("+") { promptAddAccount() })
+        rail.addView(circleRailButton(RailIconView.PLUS) { promptAddAccount() })
 
-        val settingsButton = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(0, dp(6), 0, dp(6))
+        // Settings entry: 58x56dp rounded button, drawn monitor icon,
+        // 11sp label, status dot top-right (desktop "桌面" button shape).
+        val settingsButton = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(58), dp(56))
+                .apply { topMargin = dp(10) }
+            background = RippleDrawable(
+                ColorStateList.valueOf(getColor(R.color.border_color)),
+                roundedBg(R.color.button_bg, 14, R.color.border_color),
+                roundedBg(android.R.color.white, 14)
+            )
+            isClickable = true
+            isFocusable = true
             setOnClickListener { toggleSettingsPanel() }
         }
-        val settingsIcon = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(28))
-        }
-        settingsIcon.addView(TextView(this).apply {
-            text = "▭"
-            textSize = 20f
+        val settingsInner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setTextColor(getColor(R.color.rail_text))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
             )
-        })
-        settingsDot = View(this).apply {
-            layoutParams = FrameLayout.LayoutParams(dp(8), dp(8), Gravity.TOP or Gravity.END)
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(getColor(R.color.status_off))
-            }
         }
-        settingsIcon.addView(settingsDot)
-        settingsButton.addView(settingsIcon)
-        settingsButton.addView(TextView(this).apply {
+        settingsInner.addView(RailIconView(this, RailIconView.MONITOR, getColor(R.color.muted_color)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
+        })
+        settingsInner.addView(TextView(this).apply {
             text = "设置"
             textSize = 11f
             gravity = Gravity.CENTER
-            setTextColor(getColor(R.color.rail_text))
+            setTextColor(getColor(R.color.muted_color))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(2) }
         })
+        settingsButton.addView(settingsInner)
+        settingsDot = View(this).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(8), dp(8), Gravity.TOP or Gravity.END)
+                .apply { topMargin = dp(7); rightMargin = dp(9) }
+            background = circleBg(R.color.status_off)
+        }
+        settingsButton.addView(settingsDot)
         rail.addView(settingsButton)
 
-        val divider = View(this).apply {
+        rail.addView(View(this).apply {
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(1)
-            ).apply { setMargins(dp(8), dp(8), dp(8), dp(8)) }
-            setBackgroundColor(getColor(R.color.rail_divider))
-        }
-        rail.addView(divider)
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        })
 
-        backButton = railButton("‹") { activeWebView()?.goBack() }
-        forwardButton = railButton("›") { activeWebView()?.goForward() }
+        rail.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(1))
+                .apply { topMargin = dp(2); bottomMargin = dp(2) }
+            setBackgroundColor(getColor(R.color.border_color))
+        })
+
+        backButton = circleRailButton(RailIconView.BACK) { activeWebView()?.goBack() }
+        forwardButton = circleRailButton(RailIconView.FORWARD) { activeWebView()?.goForward() }
         rail.addView(backButton)
         rail.addView(forwardButton)
-        rail.addView(railButton("↻") { activeWebView()?.reload() })
+        val reloadButton = circleRailButton(RailIconView.RELOAD) { reloadActive() }
+        reloadButton.setOnClickListener {
+            val icon = reloadButton.getChildAt(0)
+            icon.animate().cancel()
+            icon.rotation = 0f
+            icon.animate().rotationBy(360f).setDuration(600).start()
+            reloadActive()
+        }
+        rail.addView(reloadButton)
 
         container = FrameLayout(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -218,31 +266,48 @@ class MainActivity : Activity() {
         }
 
         root.addView(rail)
+        root.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(1), ViewGroup.LayoutParams.MATCH_PARENT)
+            setBackgroundColor(getColor(R.color.border_color))
+        })
         root.addView(content)
         setContentView(root)
         refreshRail()
     }
 
-    private fun railButton(label: String, onClick: () -> Unit): TextView =
-        TextView(this).apply {
-            text = label
-            textSize = 20f
-            gravity = Gravity.CENTER
-            setTextColor(getColor(R.color.rail_text))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(44)
+    /** 42dp circular rail button with a drawn icon, like the desktop app. */
+    private fun circleRailButton(kind: Int, onClick: () -> Unit): FrameLayout =
+        FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
+                .apply { topMargin = dp(10) }
+            background = RippleDrawable(
+                ColorStateList.valueOf(getColor(R.color.border_color)),
+                circleBg(R.color.button_bg, R.color.border_color),
+                circleBg(android.R.color.white)
             )
+            isClickable = true
+            isFocusable = true
             setOnClickListener { onClick() }
+            addView(RailIconView(this@MainActivity, kind, getColor(R.color.muted_color)).apply {
+                layoutParams = FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER)
+            })
         }
 
     private fun refreshRail() {
         railList.removeAllViews()
-        for (account in accounts) {
+        val avatarColors = intArrayOf(R.color.avatar_bg_1, R.color.avatar_bg_2, R.color.avatar_bg_3)
+        for ((index, account) in accounts.withIndex()) {
             val selected = account.id == activeId
             val item = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
-                setPadding(0, dp(4), 0, dp(6))
+                layoutParams = LinearLayout.LayoutParams(dp(64), dp(66))
+                    .apply { if (index > 0) topMargin = dp(6) }
+                setPadding(dp(2), dp(4), dp(2), dp(3))
+                if (selected) {
+                    background = roundedBg(R.color.button_bg, 12, R.color.border_color)
+                }
+                isClickable = true
                 setOnClickListener { switchTo(account.id) }
                 setOnLongClickListener {
                     showAccountMenu(account)
@@ -251,20 +316,26 @@ class MainActivity : Activity() {
             }
             val bitmap = if (ControlSettings.showUserAvatar) decodeAvatar(account) else null
             val avatar: View = if (bitmap != null) {
-                ImageView(this).apply {
-                    setImageBitmap(bitmap)
-                    scaleType = ImageView.ScaleType.CENTER_CROP
-                    layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.OVAL
-                        if (selected) setStroke(dp(3), getColor(R.color.avatar_selected_ring))
-                    }
-                    clipToOutline = true
-                    outlineProvider = object : android.view.ViewOutlineProvider() {
-                        override fun getOutline(view: View, outline: android.graphics.Outline) {
-                            outline.setOval(0, 0, view.width, view.height)
+                FrameLayout(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+                    background = circleBg(
+                        R.color.button_bg,
+                        if (selected) R.color.active_color else null, 2
+                    )
+                    addView(ImageView(this@MainActivity).apply {
+                        setImageBitmap(bitmap)
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        ).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) }
+                        clipToOutline = true
+                        outlineProvider = object : android.view.ViewOutlineProvider() {
+                            override fun getOutline(view: View, outline: android.graphics.Outline) {
+                                outline.setOval(0, 0, view.width, view.height)
+                            }
                         }
-                    }
+                    })
                 }
             } else {
                 TextView(this).apply {
@@ -272,15 +343,12 @@ class MainActivity : Activity() {
                     textSize = 18f
                     typeface = Typeface.DEFAULT_BOLD
                     gravity = Gravity.CENTER
-                    setTextColor(Color.WHITE)
-                    layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.OVAL
-                        setColor(getColor(R.color.avatar_background))
-                        if (selected) {
-                            setStroke(dp(3), getColor(R.color.avatar_selected_ring))
-                        }
-                    }
+                    setTextColor(Color.parseColor("#EEF1F4"))
+                    layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+                    background = circleBg(
+                        avatarColors[index % avatarColors.size],
+                        if (selected) R.color.active_color else null, 2
+                    )
                 }
             }
             val name = TextView(this).apply {
@@ -289,10 +357,10 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
-                setTextColor(getColor(R.color.rail_text))
+                if (selected) typeface = Typeface.DEFAULT_BOLD
+                setTextColor(getColor(if (selected) R.color.text_color else R.color.muted_color))
                 layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
+                    dp(60), ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { topMargin = dp(3) }
             }
             item.addView(avatar)
@@ -303,9 +371,27 @@ class MainActivity : Activity() {
     }
 
     private fun updateNavButtons() {
+        if (!::backButton.isInitialized) return
         val webView = activeWebView()
-        backButton.alpha = if (webView?.canGoBack() == true) 1f else 0.35f
-        forwardButton.alpha = if (webView?.canGoForward() == true) 1f else 0.35f
+        (backButton as? ViewGroup)?.getChildAt(0)?.alpha =
+            if (webView?.canGoBack() == true) 1f else 0.35f
+        (forwardButton as? ViewGroup)?.getChildAt(0)?.alpha =
+            if (webView?.canGoForward() == true) 1f else 0.35f
+    }
+
+    private fun reloadActive() {
+        val id = activeId ?: return
+        val webView = webViews[id] ?: run { switchTo(id); return }
+        val client = webView.webViewClient as? AccountWebViewClient
+        val url = webView.url
+        if (client?.showingError == true || url.isNullOrEmpty() ||
+            url.startsWith("about:") || url.startsWith("data:")
+        ) {
+            client?.resetErrorState()
+            webView.loadUrl(HOME_URL)
+        } else {
+            webView.reload()
+        }
     }
 
     // ------------------------------------------------------------- accounts
@@ -474,16 +560,24 @@ class MainActivity : Activity() {
             displayZoomControls = false
             loadWithOverviewMode = true
             useWideViewPort = true
-            // Present as a normal mobile Chrome so muse.ai serves its
-            // regular sign-in flow instead of blocking the WebView.
-            userAgentString = userAgentString
-                .replace("; wv", "")
-                .replace(Regex("Version/\\d+\\.\\d+ "), "")
+            textZoom = 100
+            // Desktop Chrome UA, same as the desktop app, so muse.ai
+            // serves the desktop page instead of the mobile one.
+            userAgentString = desktopUserAgent(userAgentString)
         }
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
-            // Let the page follow the system dark mode like the desktop app
-            // frame follows Muse's appearance.
-            WebSettingsCompat.setAlgorithmicDarkeningAllowed(webView.settings, true)
+        with(webView.settings) {
+            // Muse has its own dark appearance; algorithmic darkening on
+            // the desktop page can mangle it, so keep it off.
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+                WebSettingsCompat.setAlgorithmicDarkeningAllowed(this, false)
+            }
+            // Safe Browsing can block/stall auth redirects in WebView.
+            if (android.os.Build.VERSION.SDK_INT >= 26) safeBrowsingEnabled = false
+            mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
+            loadsImagesAutomatically = true
+            blockNetworkLoads = false
+            blockNetworkImage = false
         }
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
         webView.webViewClient = AccountWebViewClient(accountId)
@@ -492,9 +586,56 @@ class MainActivity : Activity() {
         return webView
     }
 
+    private fun desktopUserAgent(defaultUa: String): String {
+        val version = Regex("Chrome/([0-9.]+)").find(defaultUa)?.groupValues?.get(1)
+            ?: "140.0.0.0"
+        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/$version Safari/537.36"
+    }
+
+    /**
+     * Apply (or clear) the optional local proxy for all WebViews.
+     * ProxyController is global: it affects every WebView in the app.
+     * Empty value restores the system default.
+     */
+    private fun applyProxy(proxy: String) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return
+        try {
+            val executor = Executor { runnable -> runnable.run() }
+            if (proxy.isBlank()) {
+                ProxyController.getInstance().clearProxyOverride(executor) {}
+            } else {
+                val config = ProxyConfig.Builder()
+                    .addProxyRule(proxy)
+                    .addDirect()
+                    .build()
+                ProxyController.getInstance().setProxyOverride(config, executor) {}
+            }
+        } catch (e: Exception) {
+            // Bad proxy must never crash the app; page load will surface it.
+        }
+    }
+
+    private fun isValidProxy(value: String): Boolean {
+        val match = Regex("^([A-Za-z0-9._-]+):([0-9]{1,5})$").matchEntire(value.trim())
+            ?: return false
+        val port = match.groupValues[2].toIntOrNull() ?: return false
+        return port in 1..65535
+    }
+
     private inner class AccountWebViewClient(
-        private val accountId: String
+        private val accountId: String,
+        private val isPopup: Boolean = false
     ) : WebViewClient() {
+        private var retryCount = 0
+        var showingError = false
+            private set
+
+        fun resetErrorState() {
+            retryCount = 0
+            showingError = false
+        }
+
         override fun shouldOverrideUrlLoading(
             view: WebView,
             request: WebResourceRequest
@@ -508,7 +649,32 @@ class MainActivity : Activity() {
                 openExternal(request.url)
                 return true
             }
+            if (showingError) resetErrorState() // user tapped 重新加载
             return false
+        }
+
+        override fun onReceivedError(
+            view: WebView,
+            request: WebResourceRequest,
+            error: WebResourceError
+        ) {
+            if (!request.isForMainFrame) return
+            val failedUrl = request.url.toString()
+            if (showingError || failedUrl.startsWith("data:") ||
+                failedUrl.startsWith("about:")
+            ) return
+            if (retryCount < 3) {
+                val delay = 1000L shl retryCount // 1s, 2s, 4s
+                retryCount++
+                mainHandler.postDelayed({
+                    if (!showingError) view.loadUrl(failedUrl, mapOf("Cache-Control" to "no-cache"))
+                }, delay)
+            } else {
+                showingError = true
+                view.loadDataWithBaseURL(
+                    null, errorPageHtml(), "text/html", "utf-8", null
+                )
+            }
         }
 
         override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
@@ -518,10 +684,42 @@ class MainActivity : Activity() {
         override fun onPageFinished(view: WebView, url: String?) {
             CookieManager.getInstance().flush()
             updateNavButtons()
-            if (url?.contains("muse.ai") == true) {
+            if (!showingError && url != null &&
+                (url.startsWith("http://") || url.startsWith("https://"))
+            ) {
+                retryCount = 0
+            }
+            if (!isPopup && url?.contains("muse.ai") == true) {
                 mainHandler.postDelayed({ captureAvatar(accountId) }, 1500)
             }
         }
+    }
+
+    /** In-app error page in desktop colours; never show the raw ERR_ page. */
+    private fun errorPageHtml(): String {
+        fun hex(res: Int) = String.format("#%06X", 0xFFFFFF and getColor(res))
+        return """
+            <!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <style>
+              body{margin:0;background:${hex(R.color.app_bg)};color:${hex(R.color.text_color)};
+                   font-family:sans-serif;display:flex;align-items:center;justify-content:center;
+                   min-height:100vh}
+              .card{background:${hex(R.color.card_bg)};border:1px solid ${hex(R.color.border_color)};
+                    border-radius:14px;padding:24px;max-width:520px;margin:20px}
+              h1{font-size:20px;margin:0 0 10px}
+              p{font-size:14px;line-height:1.7;color:${hex(R.color.muted_color)};margin:0 0 10px}
+              a{display:inline-block;margin-top:8px;padding:9px 18px;border-radius:9px;
+                background:${hex(R.color.primary_color)};color:#fff;text-decoration:none;font-size:14px}
+            </style></head><body><div class="card">
+            <h1>连不上 muse.ai</h1>
+            <p>页面加载失败，自动重试了几次还是不行。最常见的原因是代理 / VPN
+            没有包含这个软件：请把「Muse 多账号安卓版」加入代理 / VPN 的应用列表，
+            或者在软件的「设置」里填本机代理（例如 127.0.0.1:7890）。</p>
+            <p>处理好后点下面按钮重新加载。</p>
+            <a href="$HOME_URL">重新加载</a>
+            </div></body></html>
+        """.trimIndent()
     }
 
     private fun openExternal(uri: Uri) {
@@ -551,6 +749,14 @@ class MainActivity : Activity() {
             @SuppressLint("SetJavaScriptEnabled")
             popup.settings.javaScriptEnabled = true
             popup.settings.domStorageEnabled = true
+            popup.settings.loadWithOverviewMode = true
+            popup.settings.useWideViewPort = true
+            popup.settings.textZoom = 100
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                popup.settings.safeBrowsingEnabled = false
+            }
+            popup.settings.mixedContentMode =
+                android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             popup.settings.userAgentString = view.settings.userAgentString
             CookieManager.getInstance().setAcceptThirdPartyCookies(popup, true)
 
@@ -558,19 +764,7 @@ class MainActivity : Activity() {
                 .setView(popup)
                 .setNegativeButton("关闭", null)
                 .create()
-            popup.webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(
-                    popupView: WebView,
-                    request: WebResourceRequest
-                ): Boolean {
-                    val scheme = request.url.scheme?.lowercase()
-                    if (scheme != "http" && scheme != "https") {
-                        openExternal(request.url)
-                        return true
-                    }
-                    return false
-                }
-            }
+            popup.webViewClient = AccountWebViewClient(accountId, isPopup = true)
             popup.webChromeClient = object : WebChromeClient() {
                 override fun onCloseWindow(window: WebView) {
                     dialog.dismiss()
@@ -731,30 +925,28 @@ class MainActivity : Activity() {
         layoutParams = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         )
-        setBackgroundColor(getColor(R.color.panel_background))
+        setBackgroundColor(getColor(R.color.app_bg))
         isVerticalScrollBarEnabled = false
     }
 
-    private fun panelText(text: String, size: Float, bold: Boolean = false): TextView =
+    private fun panelText(
+        text: String, size: Float, bold: Boolean = false, muted: Boolean = false
+    ): TextView =
         TextView(this).apply {
             this.text = text
             textSize = size
             if (bold) typeface = Typeface.DEFAULT_BOLD
-            setTextColor(getColor(R.color.rail_text))
+            setTextColor(getColor(if (muted) R.color.muted_color else R.color.text_color))
             setPadding(0, dp(2), 0, dp(2))
         }
 
     private fun panelCard(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(16), dp(14), dp(16), dp(14))
-        background = GradientDrawable().apply {
-            cornerRadius = dp(12).toFloat()
-            setColor(getColor(R.color.card_background))
-            setStroke(dp(1), getColor(R.color.rail_divider))
-        }
+        setPadding(dp(18), dp(16), dp(18), dp(16))
+        background = roundedBg(R.color.card_bg, 14, R.color.border_color)
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { setMargins(0, 0, 0, dp(12)) }
+        ).apply { setMargins(0, 0, 0, dp(14)) }
     }
 
     private fun switchRow(
@@ -772,8 +964,8 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        texts.addView(panelText(title, 16f, bold = true))
-        texts.addView(panelText(description, 13f))
+        texts.addView(panelText(title, 14f, bold = true))
+        texts.addView(panelText(description, 12f, muted = true))
         val toggle = Switch(this).apply {
             isChecked = checked
             setOnCheckedChangeListener { _, value -> onChange(value) }
@@ -783,10 +975,16 @@ class MainActivity : Activity() {
         return row
     }
 
-    private fun panelButton(label: String, onClick: () -> Unit): Button =
+    private fun panelButton(
+        label: String, danger: Boolean = false, onClick: () -> Unit
+    ): Button =
         Button(this).apply {
             text = label
+            textSize = 14f
             isAllCaps = false
+            setTextColor(getColor(if (danger) R.color.danger_color else R.color.text_color))
+            background = roundedBg(R.color.button_bg, 9, R.color.border_color)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
             setOnClickListener { onClick() }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -808,18 +1006,29 @@ class MainActivity : Activity() {
     private fun settingsContent(): LinearLayout {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(24))
+            setPadding(dp(26), dp(22), dp(26), dp(32))
+            layoutParams = FrameLayout.LayoutParams(
+                minOf(
+                    dp(640) + dp(52),
+                    resources.displayMetrics.widthPixels - dp(77)
+                ),
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
-        content.addView(panelText("设置", 22f, bold = true))
-        content.addView(panelText(
+        content.addView(panelText("设置", 20f, bold = true))
+        val subtitle = panelText(
             "让每个账号的 Muse 看这台手机的屏幕、读界面内容，并操控点按和输入。" +
                 "所有账号共用同一条通道和同一份令牌，不是只有某一个 Muse。点头像回到对话。",
-            14f
-        ))
+            13f, muted = true
+        )
+        subtitle.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(16) }
+        content.addView(subtitle)
 
         // Service status
         val statusCard = panelCard()
-        statusCard.addView(panelText("服务状态", 16f, bold = true))
+        statusCard.addView(panelText("服务状态", 14f, bold = true))
         val statusText = when {
             !McpServer.running ->
                 "服务没起来${McpServer.lastError?.let { "（$it）" } ?: ""}，重启软件再试。"
@@ -852,7 +1061,7 @@ class MainActivity : Activity() {
             "每一步都先弹窗问你。默认关，Muse 干活更连贯。",
             ControlSettings.confirmEach
         ) { value -> ControlSettings.setConfirmEach(value) })
-        controlCard.addView(buttonRow(panelButton("立即急停") {
+        controlCard.addView(buttonRow(panelButton("立即急停", danger = true) {
             ControlSettings.emergencyStop()
             updateSettingsDot()
             Toast.makeText(this, "已急停：操控开关已关", Toast.LENGTH_SHORT).show()
@@ -862,7 +1071,7 @@ class MainActivity : Activity() {
 
         // Accessibility
         val accessCard = panelCard()
-        accessCard.addView(panelText("无障碍服务", 16f, bold = true))
+        accessCard.addView(panelText("无障碍服务", 14f, bold = true))
         accessCard.addView(panelText(
             if (PhoneAccessibilityService.isEnabled) "已开启，Muse 可以看屏幕和操控。"
             else "未开启。操控手机需要它：点下面按钮去系统设置，打开「Muse 多账号安卓版」。",
@@ -893,9 +1102,66 @@ class MainActivity : Activity() {
         })
         content.addView(avatarCard)
 
+        // Local proxy (optional): for networks where muse.ai only works
+        // through a proxy/VPN that does not cover this app.
+        val proxyCard = panelCard()
+        proxyCard.addView(panelText("本机代理", 14f, bold = true))
+        proxyCard.addView(panelText(
+            "网页打不开时，先把本软件加入代理 / VPN 的应用列表；不行再在这里填" +
+                "本机代理地址（例如 127.0.0.1:7890）。保存后对软件里所有账号页面生效，" +
+                "清空则恢复系统默认。",
+            13f, muted = true
+        ))
+        val proxyInput = EditText(this).apply {
+            hint = "127.0.0.1:7890"
+            setText(ControlSettings.proxy)
+            setSingleLine(true)
+            textSize = 14f
+            setTextColor(getColor(R.color.text_color))
+            setHintTextColor(getColor(R.color.muted_color))
+            background = roundedBg(R.color.app_bg, 9, R.color.border_color)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8); bottomMargin = dp(4) }
+        }
+        proxyCard.addView(proxyInput)
+        proxyCard.addView(buttonRow(
+            panelButton("保存代理") {
+                val value = proxyInput.text.toString().trim()
+                when {
+                    value.isEmpty() -> {
+                        ControlSettings.setProxy("")
+                        applyProxy("")
+                        Toast.makeText(this, "已清空代理，恢复系统默认", Toast.LENGTH_SHORT).show()
+                        reloadActive()
+                    }
+                    !isValidProxy(value) ->
+                        Toast.makeText(
+                            this, "格式不对：填 host:port，例如 127.0.0.1:7890",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    else -> {
+                        ControlSettings.setProxy(value)
+                        applyProxy(value)
+                        Toast.makeText(this, "代理已保存", Toast.LENGTH_SHORT).show()
+                        reloadActive()
+                    }
+                }
+            },
+            panelButton("清空") {
+                proxyInput.setText("")
+                ControlSettings.setProxy("")
+                applyProxy("")
+                Toast.makeText(this, "已清空代理，恢复系统默认", Toast.LENGTH_SHORT).show()
+                reloadActive()
+            }
+        ))
+        content.addView(proxyCard)
+
         // Connection info
         val connectCard = panelCard()
-        connectCard.addView(panelText("连接信息", 16f, bold = true))
+        connectCard.addView(panelText("连接信息", 14f, bold = true))
         connectCard.addView(panelText(
             "令牌就是连接密码：没有它，谁都连不上这个服务。把地址和令牌一起给 Muse，" +
                 "每个账号的 Muse 用同一份。不要发给别人。手机装 Tailscale 并登录同一账号后，" +
@@ -1082,5 +1348,87 @@ class MainActivity : Activity() {
             })()
         """.trimIndent()
 
+    }
+}
+
+
+/** Drawn rail icons (plus / chevrons / reload / monitor), no glyph fonts. */
+private class RailIconView(
+    context: Context,
+    private val kind: Int,
+    private val color: Int
+) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        this.color = color
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        paint.strokeWidth = w * 0.09f
+        when (kind) {
+            PLUS -> {
+                canvas.drawLine(w * 0.5f, h * 0.22f, w * 0.5f, h * 0.78f, paint)
+                canvas.drawLine(w * 0.22f, h * 0.5f, w * 0.78f, h * 0.5f, paint)
+            }
+            BACK -> drawChevron(canvas, w, h, forward = false)
+            FORWARD -> drawChevron(canvas, w, h, forward = true)
+            RELOAD -> {
+                val rect = RectF(w * 0.2f, h * 0.2f, w * 0.8f, h * 0.8f)
+                canvas.drawArc(rect, -60f, 300f, false, paint)
+                val path = Path().apply {
+                    moveTo(w * 0.82f, h * 0.12f)
+                    lineTo(w * 0.8f, h * 0.34f)
+                    lineTo(w * 0.6f, h * 0.24f)
+                }
+                canvas.drawPath(path, paint)
+            }
+            MONITOR -> {
+                val rect = RectF(w * 0.08f, h * 0.16f, w * 0.92f, h * 0.74f)
+                canvas.drawRoundRect(rect, w * 0.08f, w * 0.08f, paint)
+                canvas.drawLine(w * 0.5f, h * 0.74f, w * 0.5f, h * 0.88f, paint)
+                canvas.drawLine(w * 0.3f, h * 0.9f, w * 0.7f, h * 0.9f, paint)
+            }
+        }
+    }
+
+    private fun drawChevron(canvas: Canvas, w: Float, h: Float, forward: Boolean) {
+        val path = Path()
+        if (forward) {
+            path.moveTo(w * 0.38f, h * 0.22f)
+            path.lineTo(w * 0.64f, h * 0.5f)
+            path.lineTo(w * 0.38f, h * 0.78f)
+        } else {
+            path.moveTo(w * 0.62f, h * 0.22f)
+            path.lineTo(w * 0.36f, h * 0.5f)
+            path.lineTo(w * 0.62f, h * 0.78f)
+        }
+        canvas.drawPath(path, paint)
+    }
+
+    companion object {
+        const val PLUS = 0
+        const val BACK = 1
+        const val FORWARD = 2
+        const val RELOAD = 3
+        const val MONITOR = 4
+    }
+}
+
+/** ScrollView that leaves room for the fixed rail buttons below it. */
+private class CappedScrollView(
+    context: Context,
+    private val reservedPx: Int
+) : ScrollView(context) {
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val available = MeasureSpec.getSize(heightMeasureSpec) - reservedPx
+        val capped = if (available > 0) {
+            MeasureSpec.makeMeasureSpec(available, MeasureSpec.AT_MOST)
+        } else heightMeasureSpec
+        super.onMeasure(widthMeasureSpec, capped)
     }
 }
