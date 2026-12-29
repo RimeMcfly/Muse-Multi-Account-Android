@@ -79,11 +79,13 @@ import kotlin.concurrent.thread
  * Left rail of account avatars; each account is its own WebView signed in to
  * muse.ai. Accounts are isolated with AndroidX WebKit multi-profile
  * (WebViewCompat.setProfile) when the device's WebView supports it, so each
- * account keeps its own cookies/storage and stays signed in. On WebViews
- * without multi-profile support a cookie-jar fallback isolates accounts
- * instead: switching saves the current account's cookies, clears the jar
- * and web storage, restores the target account's cookies and reloads home
- * (see README).
+ * account keeps its own cookies/storage and stays signed in. All accounts
+ * load together at startup and keep running in the background, so
+ * switching is instant — no reload, no sign-out. On WebViews without
+ * multi-profile support a cookie-jar fallback isolates accounts instead:
+ * switching saves the current account's cookies, clears the jar and web
+ * storage, restores the target account's cookies and reloads home; that
+ * mode cannot keep every account online at once (see README).
  */
 class MainActivity : Activity() {
 
@@ -178,6 +180,7 @@ class MainActivity : Activity() {
         val startId = activeId?.takeIf { id -> accounts.any { it.id == id } }
             ?: accounts.first().id
         switchTo(startId)
+        preloadAllAccounts()
         mainHandler.postDelayed(pageSync, 15_000)
     }
 
@@ -954,6 +957,63 @@ class MainActivity : Activity() {
             .apply()
     }
 
+    /**
+     * Load every account at startup (multi-profile mode) so all of them
+     * are online together and the first switch is already seamless.
+     * Staggered slightly so the active page gets the network and CPU
+     * first and the app does not jank on launch. Cookie-jar mode cannot
+     * do this: every WebView there shares one login, so background
+     * accounts must wait for their cookie swap.
+     */
+    private fun preloadAllAccounts() {
+        if (!multiProfileSupported) return
+        var delay = 700L
+        for (account in accounts) {
+            if (webViews.containsKey(account.id)) continue
+            val accountId = account.id
+            mainHandler.postDelayed({
+                if (accounts.none { it.id == accountId }) return@postDelayed
+                if (webViews.containsKey(accountId)) return@postDelayed
+                val webView = createWebView(accountId)
+                webViews[accountId] = webView
+                container.addView(
+                    webView,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+                placeAccountView(accountId, webView)
+            }, delay)
+            delay += 700L
+        }
+    }
+
+    /**
+     * Put one account view in front, or park it off-screen. Parked views
+     * stay VISIBLE and are never paused (multi-profile mode): the page
+     * keeps its live connection and timers, it just is not drawn, so
+     * switching back shows it exactly as it was. Cookie-jar mode parks
+     * with GONE + onPause instead, because its pages share one login
+     * and must not make requests as the wrong account.
+     */
+    private fun placeAccountView(id: String, webView: WebView) {
+        if (id == activeId) {
+            webView.visibility = View.VISIBLE
+            webView.translationX = 0f
+            webView.onResume()
+            webView.bringToFront()
+        } else if (multiProfileSupported) {
+            webView.visibility = View.VISIBLE
+            webView.translationX =
+                if (container.width > 0) container.width.toFloat() else 10000f
+        } else {
+            webView.visibility = View.GONE
+            webView.translationX = 0f
+            webView.onPause()
+        }
+    }
+
     private fun switchTo(id: String) {
         closeSettingsPanel()
         val previousId = activeId
@@ -975,20 +1035,6 @@ class MainActivity : Activity() {
                 }
             }
         }
-        for ((otherId, other) in webViews) {
-            if (otherId == id) {
-                other.visibility = View.VISIBLE
-                other.onResume()
-            } else {
-                other.visibility = View.GONE
-                // Pause rendering/timers of background accounts so they
-                // do not compete with the visible page. Cookies and
-                // logins are untouched; that account's live updates may
-                // just arrive when it is shown again. (pauseTimers() is
-                // global to all WebViews, so it is deliberately not used.)
-                other.onPause()
-            }
-        }
         if (webView.parent == null) {
             container.addView(
                 webView,
@@ -998,6 +1044,9 @@ class MainActivity : Activity() {
                 )
             )
         }
+        // No reload, no pause: the target page is already online and
+        // exactly where the user left it.
+        for ((otherId, other) in webViews) placeAccountView(otherId, other)
         saveAccounts()
         refreshRail()
         refreshLoadingOverlay()
@@ -1222,6 +1271,13 @@ class MainActivity : Activity() {
             blockNetworkImage = false
         }
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+        // Downloads (APK, zip, ...) cannot be handled inside a WebView —
+        // without this, tapping such a link silently does nothing.
+        // Hand them to the system browser, which downloads the file.
+        webView.setDownloadListener { url, _, _, _, _ ->
+            openExternal(Uri.parse(url))
+            Toast.makeText(this, "已交给浏览器下载", Toast.LENGTH_SHORT).show()
+        }
         webView.webViewClient = AccountWebViewClient(accountId)
         webView.webChromeClient = AccountChromeClient()
         if (loadHome) webView.loadUrl(HOME_URL)
@@ -1268,7 +1324,9 @@ class MainActivity : Activity() {
 
     private inner class AccountWebViewClient(
         private val accountId: String,
-        private val isPopup: Boolean = false
+        private val isPopup: Boolean = false,
+        /** Popup only: the tapped link went to the system browser. */
+        private val onExternalOpened: (() -> Unit)? = null
     ) : WebViewClient() {
         private var retryCount = 0
         /** True while an in-app page (reconnecting / error) is displayed. */
@@ -1289,6 +1347,8 @@ class MainActivity : Activity() {
          * retries. Cleared on manual reload / proxy-detect success.
          */
         private var suppressOverlay = false
+        /** Popup only: whether its first navigation already happened. */
+        private var popupNavigated = false
 
         fun resetErrorState() {
             retryCount = 0
@@ -1302,13 +1362,45 @@ class MainActivity : Activity() {
             view: WebView,
             request: WebResourceRequest
         ): Boolean {
-            // Every http/https navigation stays inside the account WebView —
-            // muse.ai, sign-in redirects and any link — so opening and
-            // logging in never jumps to the system browser. Only non-web
-            // schemes (tel:, mailto:, intent:, ...) go to other apps.
-            val scheme = request.url.scheme?.lowercase()
+            val uri = request.url
+            val scheme = uri.scheme?.lowercase()
+            if (scheme == "about" || scheme == "data" || scheme == "blob" ||
+                scheme == "javascript"
+            ) {
+                return false
+            }
             if (scheme != "http" && scheme != "https") {
-                openExternal(request.url)
+                openExternal(uri)
+                return true
+            }
+            // A WebView cannot download files: an APK/zip/... link
+            // tapped inside the page would silently do nothing. The
+            // system browser downloads it instead.
+            if (isDownloadUrl(uri)) {
+                openExternal(uri)
+                Toast.makeText(
+                    this@MainActivity, "已交给浏览器下载", Toast.LENGTH_SHORT
+                ).show()
+                return true
+            }
+            // muse.ai and the sign-in providers stay inside the account
+            // page, and so do redirects and page-initiated navigations
+            // (the login flow depends on them). But a link the user
+            // actually taps that leads elsewhere opens in the system
+            // browser, like on desktop — it must not replace the chat
+            // page or get trapped inside the app.
+            val host = uri.host?.lowercase() ?: ""
+            // In a popup (target=_blank / window.open) the first
+            // navigation has no tap gesture of its own; if it leads
+            // outside muse.ai and the sign-in providers it is an
+            // external link, not a login window.
+            val popupExternal = isPopup && !popupNavigated
+            popupNavigated = true
+            if (!isInternalHost(host) && !isAuthUrl(uri) &&
+                !request.isRedirect && (request.hasGesture() || popupExternal)
+            ) {
+                openExternal(uri)
+                onExternalOpened?.invoke()
                 return true
             }
             if (showingError) resetErrorState() // user tapped 重新加载
@@ -1608,6 +1700,39 @@ class MainActivity : Activity() {
         """.trimIndent()
     }
 
+    private fun isInternalHost(host: String): Boolean =
+        host == "muse.ai" || host.endsWith(".muse.ai")
+
+    /** Sign-in providers whose pages must stay in the account WebView. */
+    private fun isAuthUrl(uri: Uri): Boolean {
+        val host = uri.host?.lowercase() ?: return false
+        if (host in setOf(
+                "accounts.google.com", "login.microsoftonline.com",
+                "login.live.com", "appleid.apple.com", "idmsa.apple.com",
+                "auth.openai.com", "auth.meta.com",
+                "accountscenter.facebook.com"
+            )
+        ) {
+            return true
+        }
+        // Only the login paths of these stay inside; a chat link to a
+        // GitHub repo or a Facebook page is an external link.
+        val path = uri.path?.lowercase() ?: ""
+        return (host == "github.com" && path.startsWith("/login")) ||
+            ((host == "www.facebook.com" || host == "facebook.com") &&
+                (path.startsWith("/login") || path.startsWith("/dialog")))
+    }
+
+    private fun isDownloadUrl(uri: Uri): Boolean {
+        val path = uri.path?.lowercase() ?: return false
+        val extension = path.substringAfterLast('.', "")
+        return extension in setOf(
+            "apk", "zip", "rar", "7z", "tar", "gz", "exe", "msi", "dmg",
+            "ipa", "pkg", "deb", "pdf", "doc", "docx", "xls", "xlsx",
+            "ppt", "pptx", "mp4", "mp3", "wav", "mov", "iso"
+        )
+    }
+
     private fun openExternal(uri: Uri) {
         try {
             startActivity(Intent(Intent.ACTION_VIEW, uri))
@@ -1652,6 +1777,7 @@ class MainActivity : Activity() {
             popup.settings.userAgentString = view.settings.userAgentString
             CookieManager.getInstance().setAcceptThirdPartyCookies(popup, true)
 
+            var popupOpenedExternal = false
             val dialog = Dialog(
                 this@MainActivity,
                 android.R.style.Theme_Translucent_NoTitleBar
@@ -1677,7 +1803,23 @@ class MainActivity : Activity() {
             )
             popupCard.addView(popup)
             dialog.setContentView(popupCard)
-            popup.webViewClient = AccountWebViewClient(accountId, isPopup = true)
+            popup.setDownloadListener { url, _, _, _, _ ->
+                popupOpenedExternal = true
+                openExternal(Uri.parse(url))
+                Toast.makeText(
+                    this@MainActivity, "已交给浏览器下载", Toast.LENGTH_SHORT
+                ).show()
+                dialog.dismiss()
+            }
+            popup.webViewClient = AccountWebViewClient(
+                accountId, isPopup = true,
+                onExternalOpened = {
+                    // The link opened in the system browser; close the
+                    // popup without reloading the chat page behind it.
+                    popupOpenedExternal = true
+                    dialog.dismiss()
+                }
+            )
             popup.webChromeClient = object : WebChromeClient() {
                 override fun onCloseWindow(window: WebView) {
                     // Dismiss listener destroys the popup and reloads.
@@ -1690,7 +1832,9 @@ class MainActivity : Activity() {
                 // leak) after the sign-in flow closes.
                 popup.stopLoading()
                 popup.destroy()
-                view.reload()
+                // After a sign-in flow the account page reloads to pick
+                // up the new login; after an external link it must not.
+                if (!popupOpenedExternal) view.reload()
             }
             dialog.show()
             dialog.window?.apply {
@@ -1816,6 +1960,9 @@ class MainActivity : Activity() {
             openSettingsPanel()
             settingsPanel.post { settingsPanel.scrollTo(0, scrollY) }
         }
+        container.post {
+            for ((otherId, other) in webViews) placeAccountView(otherId, other)
+        }
         activeId?.let { accountId ->
             mainHandler.postDelayed({
                 webViews[accountId]?.let { injectPageFix(it) }
@@ -1831,7 +1978,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        activeWebView()?.onResume()
+        // Every account stays online, not just the visible one.
+        for (webView in webViews.values) webView.onResume()
         // Coming back from system settings (accessibility switch, etc.):
         // refresh the panel status and the rail dot right away instead of
         // showing stale "未开启" until the user taps 刷新状态.
@@ -1847,7 +1995,10 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
-        activeWebView()?.onPause()
+        // Deliberately no WebView.onPause(): accounts keep their live
+        // connection while the app is in the background, so coming back
+        // is seamless. Android may still kill the process under memory
+        // pressure; logins are persisted either way.
         activeId?.let { if (cookieJarOwnerId == it) saveCookieJar(it) }
         CookieManager.getInstance().flush()
         super.onPause()
@@ -2020,8 +2171,11 @@ class MainActivity : Activity() {
             13f
         ))
         statusCard.addView(panelText(
-            if (multiProfileSupported) "账号隔离：独立 profile"
-            else "账号隔离：cookie 罐（切换账号时换登录状态）",
+            if (multiProfileSupported)
+                "账号隔离：独立 profile（全部账号同时在线，切换不刷新、不掉线）"
+            else
+                "账号隔离：cookie 罐（这台设备的 WebView 不支持独立 profile，" +
+                    "切换时换登录状态并重新加载，无法全部同时在线）",
             13f, muted = true
         ))
         content.addView(statusCard)
