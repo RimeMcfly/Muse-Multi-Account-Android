@@ -527,38 +527,19 @@ class MainActivity : Activity() {
     }
 
     /**
-     * The one piece of CSS the native page still needs: Muse's
-     * Settings dialog anchors itself to the bottom-right in this
-     * WebView and lands off-screen. Centre dialogs and cap them to
-     * the screen; everything else about the page stays native.
-     * Injected once per page load — no observer, no timer.
+     * The one page fix the native layout still needs: Muse's Settings
+     * dialog anchors itself to the bottom-right in this WebView and
+     * lands off-screen, and capping it at 640px clipped its two-column
+     * layout on the right. This centres modal dialogs at their native
+     * design width (widening only when inner content is clipped) and
+     * scales a dialog down only when the viewport is narrower than it
+     * needs. Menus/popovers are excluded. No polling, no observer:
+     * one check after a click or resize, nothing while chatting.
      */
     private fun injectDialogFix(webView: WebView) {
-        webView.evaluateJavascript(
-            """
-            (() => {
-              const ID = 'muse-multiaccount-dialog-fix';
-              if (document.getElementById(ID)) return;
-              const style = document.createElement('style');
-              style.id = ID;
-              style.textContent =
-                '[role="dialog"],[aria-modal="true"]{' +
-                'position:fixed!important;left:50%!important;top:50%!important;' +
-                'right:auto!important;bottom:auto!important;margin:0!important;' +
-                'transform:translate(-50%,-50%)!important;' +
-                'width:min(640px,94vw)!important;height:auto!important;' +
-                'max-width:94vw!important;max-height:92dvh!important;' +
-                'overflow:auto!important;overscroll-behavior:contain!important;' +
-                'box-sizing:border-box!important}' +
-                '[role="alertdialog"],dialog{' +
-                'max-width:94vw!important;max-height:92dvh!important;' +
-                'overflow:auto!important;box-sizing:border-box!important}';
-              (document.head || document.documentElement).appendChild(style);
-            })()
-            """.trimIndent(),
-            null
-        )
+        webView.evaluateJavascript(DIALOG_FIX_JS, null)
     }
+
 
     private fun buildUi() {
         val root = LinearLayout(this).apply {
@@ -2358,6 +2339,160 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        const val DIALOG_FIX_JS = """
+(function() {
+  if (window.__museDlgFixV2) {
+    window.__museDlgFixV2.schedule();
+    return;
+  }
+
+  var STYLE_ID = '__muse_dlg_fix_v2_css';
+  var CSS_TEXT = [
+    '[role="dialog"]:not([data-side]):not([data-radix-popper-content-wrapper] *):not([data-floating-ui-portal] *),',
+    '[aria-modal="true"]:not([role="menu"]):not([role="listbox"]):not([role="tooltip"]):not([data-side]){',
+      'position:fixed!important;left:50%!important;top:50%!important;',
+      'right:auto!important;bottom:auto!important;margin:0!important;',
+      'translate:none!important;transform-origin:center center!important;',
+      'transform:translate(-50%,-50%) scale(var(--muse-dlg-scale,1))!important;',
+      'height:auto!important;max-height:var(--muse-dlg-maxh,92dvh)!important;',
+      'box-sizing:border-box!important;overscroll-behavior:contain!important;',
+    '}',
+    '.muse-dlg-managed,.muse-dlg-managed *{box-sizing:border-box;}',
+    '.muse-dlg-managed div,.muse-dlg-managed main,.muse-dlg-managed section,.muse-dlg-managed article{min-width:0;}',
+    '.muse-dlg-scaled{',
+      'width:var(--muse-dlg-w)!important;',
+      'max-width:none!important;',
+      'overflow:auto!important;',
+    '}',
+    '[role="alertdialog"],dialog[open]{',
+      'max-width:94vw;max-height:92dvh!important;',
+      'overflow:auto!important;box-sizing:border-box!important;',
+    '}'
+  ].join('');
+
+  if (!document.getElementById(STYLE_ID)) {
+    var st = document.createElement('style');
+    st.id = STYLE_ID;
+    st.textContent = CSS_TEXT;
+    (document.head || document.documentElement).appendChild(st);
+  }
+
+  var DLG_SEL = '[role="dialog"],[aria-modal="true"],[role="alertdialog"],dialog[open]';
+
+  function isExcluded(el) {
+    var role = (el.getAttribute('role') || '').toLowerCase();
+    if (role === 'menu' || role === 'listbox' || role === 'tooltip' || role === 'combobox') return true;
+    if (el.hasAttribute('data-side')) return true;
+    if (el.closest('[data-radix-popper-content-wrapper],[data-floating-ui-portal]')) return true;
+    if (el.querySelector('[role="dialog"],[aria-modal="true"]')) return true;
+    return false;
+  }
+
+  function fitDialog(dlg) {
+    if (!dlg || !dlg.isConnected || isExcluded(dlg)) return;
+    var cs = getComputedStyle(dlg);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return;
+
+    dlg.classList.remove('muse-dlg-scaled');
+    dlg.style.removeProperty('--muse-dlg-scale');
+    dlg.style.removeProperty('--muse-dlg-w');
+    dlg.style.removeProperty('--muse-dlg-maxh');
+    dlg.classList.add('muse-dlg-managed');
+
+    var vw = document.documentElement.clientWidth || window.innerWidth;
+    var vh = document.documentElement.clientHeight || window.innerHeight;
+    var availW = Math.max(200, Math.floor(vw * 0.94));
+    var availH = Math.max(240, Math.floor(vh * 0.92));
+
+    var dRect = dlg.getBoundingClientRect();
+    if (dRect.width < 40 || dRect.height < 40) return;
+
+    var maxRight = dRect.right;
+    var maxInnerW = Math.max(dRect.width, dlg.scrollWidth);
+    var hasTwoCol = false;
+    var leftColW = 0;
+
+    var nodes = dlg.querySelectorAll('div,main,section,aside,nav,form,table');
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      var r = el.getBoundingClientRect();
+      if (r.width < 1 || r.height < 1) continue;
+      var ecs = getComputedStyle(el);
+      var isHScroll = ecs.overflowX === 'auto' || ecs.overflowX === 'scroll';
+      var effW = isHScroll ? r.width : Math.max(r.width, el.scrollWidth);
+      var rightEdge = r.left + effW;
+      if (rightEdge > maxRight) maxRight = rightEdge;
+      if (effW > maxInnerW) maxInnerW = effW;
+
+      if (!hasTwoCol && el.children.length >= 2 && r.height >= 160) {
+        var cols = [];
+        for (var j = 0; j < el.children.length && cols.length < 2; j++) {
+          var ch = el.children[j];
+          var chCs = getComputedStyle(ch);
+          if (chCs.display === 'none' || chCs.position === 'absolute' || chCs.position === 'fixed') continue;
+          var cr = ch.getBoundingClientRect();
+          if (cr.height >= 120 && cr.width > 0) cols.push(cr);
+        }
+        if (cols.length === 2 && cols[0].width >= 100 && cols[0].right <= cols[1].left + 8) {
+          hasTwoCol = true;
+          leftColW = Math.round(cols[0].width);
+        }
+      }
+    }
+
+    var needW = Math.ceil(Math.max(maxInnerW, maxRight - dRect.left));
+    if (hasTwoCol) {
+      var minTwoColW = Math.min(840, Math.max(720, leftColW + 500));
+      if (needW < minTwoColW) needW = minTwoColW;
+    }
+    needW = Math.min(needW, 960);
+
+    if (needW <= availW) {
+      if (needW > dRect.width + 2) {
+        dlg.style.setProperty('--muse-dlg-w', needW + 'px');
+        dlg.style.setProperty('--muse-dlg-scale', '1');
+        dlg.style.setProperty('--muse-dlg-maxh', availH + 'px');
+        dlg.classList.add('muse-dlg-scaled');
+      }
+      return;
+    }
+
+    var scale = Math.max(0.32, Math.min(1, +(availW / needW).toFixed(4)));
+    var unscaledMaxH = Math.floor(availH / scale);
+    dlg.style.setProperty('--muse-dlg-w', needW + 'px');
+    dlg.style.setProperty('--muse-dlg-scale', String(scale));
+    dlg.style.setProperty('--muse-dlg-maxh', unscaledMaxH + 'px');
+    dlg.classList.add('muse-dlg-scaled');
+  }
+
+  function fitAll() {
+    var list = document.querySelectorAll(DLG_SEL);
+    for (var i = 0; i < list.length; i++) fitDialog(list[i]);
+  }
+
+  var rafId = 0, timerId = 0;
+  function schedule() {
+    if (!rafId) {
+      rafId = requestAnimationFrame(function() {
+        rafId = 0;
+        fitAll();
+        /* Second pass only if a dialog actually exists (mount animation);
+           plain clicks with no dialog cost one query and nothing else. */
+        if (document.querySelector(DLG_SEL)) {
+          clearTimeout(timerId);
+          timerId = setTimeout(fitAll, 180);
+        }
+      });
+    }
+  }
+
+  document.addEventListener('click', schedule, true);
+  window.addEventListener('resize', schedule, { passive: true });
+
+  window.__museDlgFixV2 = { fitAll: fitAll, schedule: schedule };
+  schedule();
+})();
+"""
         private const val HOME_URL = "https://muse.ai/"
         private const val PREFS = "accounts"
         private const val KEY_ACCOUNTS = "accounts_json"
