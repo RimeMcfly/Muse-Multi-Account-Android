@@ -95,6 +95,10 @@ class MainActivity : Activity() {
     private val webViews = mutableMapOf<String, WebView>()
     private var activeId: String? = null
 
+    private lateinit var rootLayout: LinearLayout
+    private lateinit var railSlot: FrameLayout
+    private lateinit var railDivider: View
+    private lateinit var contentFrame: FrameLayout
     private lateinit var railList: LinearLayout
     private lateinit var container: FrameLayout
     private lateinit var loadingOverlay: FrameLayout
@@ -111,6 +115,23 @@ class MainActivity : Activity() {
     private val lastAvatarSourceHash = mutableMapOf<String, Int>()
     /** accountId -> (avatar data hash, decoded bitmap) for the rail. */
     private val avatarBitmapCache = mutableMapOf<String, Pair<Int, Bitmap>>()
+    /** accountId -> last elapsedRealtime when avatar DOM was scanned. */
+    private val lastAvatarCheckAt = mutableMapOf<String, Long>()
+    /** Cached rail item views for zero-rebuild selection switching. */
+    private data class RailItemHolder(
+        val root: LinearLayout,
+        val avatar: View,
+        val name: TextView,
+        val hasBitmap: Boolean,
+        val fallbackColorRes: Int
+    )
+    private val railHolders = mutableMapOf<String, RailItemHolder>()
+    /** Serial background preload queue (waits for active page first). */
+    private val preloadQueue = ArrayDeque<String>()
+    private var preloadStarted = false
+    private var preloadingAccountId: String? = null
+    private var preloadFallback: Runnable? = null
+    private var preloadStepTimeout: Runnable? = null
     private var statusTextView: TextView? = null
     private var allowControlSwitch: Switch? = null
     private var lastAccessEnabled: Boolean? = null
@@ -169,7 +190,7 @@ class MainActivity : Activity() {
         val startId = activeId?.takeIf { id -> accounts.any { it.id == id } }
             ?: accounts.first().id
         switchTo(startId)
-        preloadAllAccounts()
+        schedulePreloadStart()
     }
 
     /**
@@ -408,7 +429,7 @@ class MainActivity : Activity() {
     private fun applyWindowColors() {
         window.statusBarColor = palette.railBg
         window.navigationBarColor = palette.railBg
-        window.setBackgroundDrawable(ColorDrawable(palette.railBg))
+        window.setBackgroundDrawable(ColorDrawable(palette.appBg))
         @Suppress("DEPRECATION")
         var flags = window.decorView.systemUiVisibility
         flags = if (frameDark) {
@@ -423,10 +444,9 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Switch the whole frame (rail, cards, buttons, settings panel, loading
-     * cover, status bar) to the given appearance. Only the native chrome is
-     * rebuilt: WebViews are detached and re-attached untouched, so pages do
-     * not reload and logins are kept.
+     * Switch the native frame chrome to the given appearance WITHOUT
+     * detaching WebViews from the window, so Chromium keeps GPU layers
+     * warm and never stalls or reloads.
      */
     private fun applyFrameTheme(dark: Boolean) {
         if (dark == frameDark && ::container.isInitialized) {
@@ -439,24 +459,24 @@ class MainActivity : Activity() {
         val wasPanelOpen = panelOpen
         val panelScrollY = if (wasPanelOpen) settingsPanel.scrollY else 0
         val proxyDraft = if (wasPanelOpen) proxyInputRef?.text?.toString() else null
-        val detached = webViews.values.toList()
-        for (webView in detached) {
-            (webView.parent as? ViewGroup)?.removeView(webView)
+
+        railDivider.setBackgroundColor(palette.border)
+        for (webView in webViews.values) {
             webView.setBackgroundColor(palette.appBg)
         }
-        buildUi()
-        for ((id, webView) in webViews) {
-            webView.visibility = if (id == activeId) View.VISIBLE else View.GONE
-            container.addView(
-                webView,
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-            )
-        }
+        railSlot.removeAllViews()
+        railSlot.addView(buildRail())
+        refreshRail()
+
+        val overlayIndex = contentFrame.indexOfChild(loadingOverlay)
+        contentFrame.removeView(loadingOverlay)
+        loadingOverlay = buildLoadingOverlay()
+        contentFrame.addView(loadingOverlay, if (overlayIndex >= 0) overlayIndex else 1)
+
+        settingsPanel.setBackgroundColor(palette.appBg)
         applyWindowColors()
         refreshLoadingOverlay()
+        updateSettingsDot()
         if (wasPanelOpen) {
             openSettingsPanel()
             if (proxyDraft != null) proxyInputRef?.setText(proxyDraft)
@@ -465,24 +485,28 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Sync everything derived from the active account's page in ONE JS
-     * evaluation: Muse appearance (frame follows it, same logic as the
-     * desktop app) and the user avatar. Called only on page load and
-     * account switch — no timer ever polls the page.
-     * An explicit Muse light/dark choice wins over the system; "system"
-     * in Muse means follow Android.
+     * Sync appearance (always cheap) and avatar (only when enabled and due)
+     * from the active page in ONE JS evaluation — zero polling.
      */
-    private fun syncPageState(accountId: String) {
+    private fun syncPageState(accountId: String, includeAvatar: Boolean = true) {
         if (pageSyncInFlight || accountId != activeId) return
         val webView = webViews[accountId] ?: return
         val url = webView.url ?: return
         if (!url.contains("muse.ai")) return
+        val account = accounts.firstOrNull { it.id == accountId } ?: return
+        val scanAvatar = includeAvatar && ControlSettings.showUserAvatar
+        val script = when {
+            !scanAvatar -> THEME_ONLY_SCRIPT
+            account.avatarBase64 == null -> PAGE_STATE_FORCE_AVATAR_SCRIPT
+            else -> PAGE_STATE_SCRIPT
+        }
+        if (scanAvatar) {
+            lastAvatarCheckAt[accountId] = android.os.SystemClock.elapsedRealtime()
+        }
         pageSyncInFlight = true
-        webView.evaluateJavascript(PAGE_STATE_SCRIPT) { result ->
+        webView.evaluateJavascript(script) { result ->
             pageSyncInFlight = false
             if (accountId != activeId) return@evaluateJavascript
-            // evaluateJavascript JSON-encodes the JS string result, so it
-            // arrives quoted/escaped: unwrap one level before parsing.
             val state = try {
                 val unwrapped = JSONArray("[" + (result ?: "\"\"") + "]")
                     .optString(0, "{}")
@@ -506,20 +530,25 @@ class MainActivity : Activity() {
                 }
                 applyFrameTheme(dark)
             }
-            // Avatar (skip re-decoding/downloading the same source)
-            val found = try {
-                JSONObject(state.optString("a", "{}")).optString("url")
-            } catch (e: Exception) {
-                ""
-            }
-            if (found.isNotEmpty()) {
-                val hash = found.hashCode()
-                if (lastAvatarSourceHash[accountId] != hash) {
-                    lastAvatarSourceHash[accountId] = hash
-                    if (found.startsWith("data:image")) {
-                        saveAvatarDataUrl(accountId, found)
-                    } else if (found.startsWith("https://")) {
-                        downloadAvatar(accountId, found)
+            // Avatar (skip when disabled or unchanged)
+            if (scanAvatar) {
+                val rawAvatar = state.optString("a")
+                val found = if (rawAvatar.isNotEmpty()) {
+                    try {
+                        JSONObject(rawAvatar).optString("url")
+                    } catch (e: Exception) {
+                        ""
+                    }
+                } else ""
+                if (found.isNotEmpty()) {
+                    val hash = found.hashCode()
+                    if (lastAvatarSourceHash[accountId] != hash) {
+                        lastAvatarSourceHash[accountId] = hash
+                        if (found.startsWith("data:image")) {
+                            saveAvatarDataUrl(accountId, found)
+                        } else if (found.startsWith("https://")) {
+                            downloadAvatar(accountId, found)
+                        }
                     }
                 }
             }
@@ -542,17 +571,48 @@ class MainActivity : Activity() {
 
 
     private fun buildUi() {
-        val root = LinearLayout(this).apply {
+        rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(themedColor(R.color.app_bg))
+        }
+        railSlot = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(76), ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        railSlot.addView(buildRail())
+        railDivider = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(1), ViewGroup.LayoutParams.MATCH_PARENT)
+            setBackgroundColor(themedColor(R.color.border_color))
+        }
+        container = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        loadingOverlay = buildLoadingOverlay()
+        settingsPanel = buildSettingsPanel()
+        settingsPanel.visibility = View.GONE
+        contentFrame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f
+            )
+            addView(container)
+            addView(loadingOverlay)
+            addView(settingsPanel)
         }
 
-        // Rail: 76dp wide, 12dp vertical padding, 10dp gaps, 1dp right
-        // border — same metrics as the desktop app.
+        rootLayout.addView(railSlot)
+        rootLayout.addView(railDivider)
+        rootLayout.addView(contentFrame)
+        setContentView(rootLayout)
+        refreshRail()
+    }
+
+    private fun buildRail(): LinearLayout {
         val rail = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(dp(76), ViewGroup.LayoutParams.MATCH_PARENT)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
             setPadding(0, dp(12), 0, dp(12))
             setBackgroundColor(themedColor(R.color.rail_bg))
         }
@@ -572,8 +632,6 @@ class MainActivity : Activity() {
 
         rail.addView(circleRailButton(RailIconView.PLUS) { promptAddAccount() })
 
-        // Settings entry: 58x56dp rounded button, drawn monitor icon,
-        // 11sp label, status dot top-right (desktop "桌面" button shape).
         val settingsButton = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(58), dp(56))
                 .apply { topMargin = dp(10) }
@@ -639,69 +697,41 @@ class MainActivity : Activity() {
             reloadActive()
         }
         rail.addView(reloadButton)
+        return rail
+    }
 
-        container = FrameLayout(this).apply {
+    private fun buildLoadingOverlay(): FrameLayout = FrameLayout(this).apply {
+        layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        setBackgroundColor(themedColor(R.color.app_bg))
+        isClickable = true
+        isFocusable = true
+        val center = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
             layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER
             )
-            setBackgroundColor(themedColor(R.color.app_bg))
         }
-        // Loading cover over the web area: app_bg + spinner, so the page
-        // area never flashes white before the first frame. Sits below the
-        // settings panel, above the WebViews.
-        loadingOverlay = FrameLayout(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
-            )
-            setBackgroundColor(themedColor(R.color.app_bg))
-            isClickable = true
-            isFocusable = true
-            val center = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                layoutParams = FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER
-                )
-            }
-            center.addView(ProgressBar(this@MainActivity).apply {
-                isIndeterminate = true
-                indeterminateTintList =
-                    ColorStateList.valueOf(themedColor(R.color.active_color))
-                layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
-            })
-            center.addView(TextView(this@MainActivity).apply {
-                text = "正在加载…"
-                textSize = 13f
-                gravity = Gravity.CENTER
-                setTextColor(themedColor(R.color.muted_color))
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(12) }
-            })
-            addView(center)
-        }
-        settingsPanel = buildSettingsPanel()
-        settingsPanel.visibility = View.GONE
-        val content = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f
-            )
-            setBackgroundColor(themedColor(R.color.app_bg))
-            addView(container)
-            addView(loadingOverlay)
-            addView(settingsPanel)
-        }
-
-        root.addView(rail)
-        root.addView(View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(1), ViewGroup.LayoutParams.MATCH_PARENT)
-            setBackgroundColor(themedColor(R.color.border_color))
+        center.addView(ProgressBar(this@MainActivity).apply {
+            isIndeterminate = true
+            indeterminateTintList =
+                ColorStateList.valueOf(themedColor(R.color.active_color))
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
         })
-        root.addView(content)
-        setContentView(root)
-        refreshRail()
+        center.addView(TextView(this@MainActivity).apply {
+            text = "正在加载…"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(themedColor(R.color.muted_color))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) }
+        })
+        addView(center)
     }
 
     /** 42dp circular rail button with a drawn icon, like the desktop app. */
@@ -724,9 +754,11 @@ class MainActivity : Activity() {
 
     private fun refreshRail() {
         railList.removeAllViews()
+        railHolders.clear()
         val avatarColors = intArrayOf(R.color.avatar_bg_1, R.color.avatar_bg_2, R.color.avatar_bg_3)
         for ((index, account) in accounts.withIndex()) {
             val selected = account.id == activeId
+            val fallbackColor = avatarColors[index % avatarColors.size]
             val item = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
@@ -775,7 +807,7 @@ class MainActivity : Activity() {
                     setTextColor(Color.parseColor("#EEF1F4"))
                     layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
                     background = circleBg(
-                        avatarColors[index % avatarColors.size],
+                        fallbackColor,
                         if (selected) R.color.active_color else null, 2
                     )
                 }
@@ -795,17 +827,44 @@ class MainActivity : Activity() {
             item.addView(avatar)
             item.addView(name)
             railList.addView(item)
+            railHolders[account.id] = RailItemHolder(item, avatar, name, bitmap != null, fallbackColor)
         }
+        updateNavButtons()
+    }
+
+    /** Fast path for account switching: restyle only the two affected items. */
+    private fun updateRailSelection(previousId: String?, newId: String) {
+        if (railHolders.size != accounts.size || !railHolders.containsKey(newId)) {
+            refreshRail()
+            return
+        }
+        fun styleItem(id: String?, selected: Boolean) {
+            val h = id?.let { railHolders[it] } ?: return
+            h.root.background = if (selected) roundedBg(R.color.button_bg, 12, R.color.border_color) else null
+            h.avatar.background = circleBg(
+                if (h.hasBitmap) R.color.button_bg else h.fallbackColorRes,
+                if (selected) R.color.active_color else null,
+                2
+            )
+            h.name.typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            h.name.setTextColor(themedColor(if (selected) R.color.text_color else R.color.muted_color))
+        }
+        if (previousId != newId) styleItem(previousId, false)
+        styleItem(newId, true)
         updateNavButtons()
     }
 
     private fun updateNavButtons() {
         if (!::backButton.isInitialized) return
         val webView = activeWebView()
-        (backButton as? ViewGroup)?.getChildAt(0)?.alpha =
-            if (webView?.canGoBack() == true) 1f else 0.35f
-        (forwardButton as? ViewGroup)?.getChildAt(0)?.alpha =
-            if (webView?.canGoForward() == true) 1f else 0.35f
+        val backAlpha = if (webView?.canGoBack() == true) 1f else 0.35f
+        val fwdAlpha = if (webView?.canGoForward() == true) 1f else 0.35f
+        (backButton as? ViewGroup)?.getChildAt(0)?.let {
+            if (it.alpha != backAlpha) it.alpha = backAlpha
+        }
+        (forwardButton as? ViewGroup)?.getChildAt(0)?.let {
+            if (it.alpha != fwdAlpha) it.alpha = fwdAlpha
+        }
     }
 
     /** Show the loading cover if the active account is still loading. */
@@ -885,62 +944,104 @@ class MainActivity : Activity() {
             .apply()
     }
 
+    /** Switching accounts only persists the active ID, skipping big avatar JSON serialization. */
+    private fun saveActiveId() {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putString(KEY_ACTIVE, activeId)
+            .apply()
+    }
+
     /**
-     * Load every account at startup (multi-profile mode) so all of them
-     * are online together and the first switch is already seamless.
-     * Staggered slightly so the active page gets the network and CPU
-     * first and the app does not jank on launch. Cookie-jar mode cannot
-     * do this: every WebView there shares one login, so background
-     * accounts must wait for their cookie swap.
+     * Wait for the active account to finish its first load (or 5s cap) before
+     * preloading background accounts serially one by one, so launch never janks
+     * while all accounts still end up online simultaneously.
      */
-    private fun preloadAllAccounts() {
-        if (!multiProfileSupported) return
-        var delay = 1500L
+    private fun schedulePreloadStart() {
+        if (!multiProfileSupported || preloadStarted) return
+        val fallback = Runnable { startPreloadQueue() }
+        preloadFallback = fallback
+        mainHandler.postDelayed(fallback, 5_000L)
+    }
+
+    private fun startPreloadQueue() {
+        if (!multiProfileSupported || preloadStarted) return
+        preloadStarted = true
+        preloadFallback?.let { mainHandler.removeCallbacks(it) }
+        preloadFallback = null
+        preloadQueue.clear()
         for (account in accounts) {
-            if (webViews.containsKey(account.id)) continue
-            val accountId = account.id
-            mainHandler.postDelayed({
-                if (accounts.none { it.id == accountId }) return@postDelayed
-                if (webViews.containsKey(accountId)) return@postDelayed
-                val webView = createWebView(accountId)
-                webViews[accountId] = webView
-                container.addView(
-                    webView,
-                    FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
+            if (account.id != activeId && !webViews.containsKey(account.id)) {
+                preloadQueue.addLast(account.id)
+            }
+        }
+        preloadNextAccount()
+    }
+
+    private fun preloadNextAccount() {
+        if (!multiProfileSupported || isDestroyed) return
+        preloadStepTimeout?.let { mainHandler.removeCallbacks(it) }
+        preloadStepTimeout = null
+        preloadingAccountId = null
+        while (preloadQueue.isNotEmpty()) {
+            val nextId = preloadQueue.removeFirst()
+            if (accounts.none { it.id == nextId } || webViews.containsKey(nextId)) continue
+            preloadingAccountId = nextId
+            val webView = createWebView(nextId)
+            webViews[nextId] = webView
+            container.addView(
+                webView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
                 )
-                placeAccountView(accountId, webView)
-            }, delay)
-            delay += 1500L
+            )
+            placeAccountView(nextId, webView)
+            val stepTimeout = Runnable { preloadNextAccount() }
+            preloadStepTimeout = stepTimeout
+            mainHandler.postDelayed(stepTimeout, 4_000L)
+            return
+        }
+    }
+
+    private fun onAccountPageSettled(accountId: String) {
+        if (!multiProfileSupported) return
+        if (!preloadStarted && accountId == activeId) {
+            preloadFallback?.let { mainHandler.removeCallbacks(it) }
+            preloadFallback = null
+            mainHandler.postDelayed({ startPreloadQueue() }, 500L)
+        } else if (preloadingAccountId == accountId) {
+            preloadStepTimeout?.let { mainHandler.removeCallbacks(it) }
+            preloadStepTimeout = null
+            preloadingAccountId = null
+            mainHandler.postDelayed({ preloadNextAccount() }, 600L)
         }
     }
 
     /**
-     * Put one account view in front, or park it. Parked views are
-     * INVISIBLE and never paused (multi-profile mode): the page keeps
-     * its live connection, it just is not drawn, so switching back
-     * shows it exactly as it was without background rendering cost.
-     * Cookie-jar mode parks with GONE + onPause instead, because its
-     * pages share one login and must not make requests as the wrong
-     * account.
+     * Foreground account is VISIBLE with IMPORTANT renderer priority.
+     * Background accounts in multi-profile mode are GONE (skipped during
+     * Android measure/layout/draw) and BOUND priority without waiving,
+     * keeping WebSockets/sessions alive while letting the active page run
+     * smoothly. Cookie-jar fallback keeps GONE + onPause.
      */
     private fun placeAccountView(id: String, webView: WebView) {
         if (id == activeId) {
-            webView.visibility = View.VISIBLE
-            webView.translationX = 0f
+            if (webView.visibility != View.VISIBLE) webView.visibility = View.VISIBLE
+            if (webView.translationX != 0f) webView.translationX = 0f
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            }
             webView.onResume()
             webView.bringToFront()
         } else if (multiProfileSupported) {
-            // Online but not drawn: JS and the live connection keep
-            // running, rendering stops, so background accounts cost
-            // almost nothing and the visible page stays smooth.
-            webView.visibility = View.INVISIBLE
-            webView.translationX = 0f
+            if (webView.visibility != View.GONE) webView.visibility = View.GONE
+            if (webView.translationX != 0f) webView.translationX = 0f
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false)
+            }
         } else {
-            webView.visibility = View.GONE
-            webView.translationX = 0f
+            if (webView.visibility != View.GONE) webView.visibility = View.GONE
+            if (webView.translationX != 0f) webView.translationX = 0f
             webView.onPause()
         }
     }
@@ -949,11 +1050,9 @@ class MainActivity : Activity() {
         closeSettingsPanel()
         val previousId = activeId
         activeId = id
-        // In cookie-jar fallback mode the target page must not load until
-        // its own cookies are in the jar, or it would show (and keep) the
-        // previous account's login. The swap below loads home when ready.
         val needsCookieSwap = !multiProfileSupported && cookieJarOwnerId != id &&
             cookieSwapTargetId != id
+        val isNewView = !webViews.containsKey(id)
         val webView = webViews.getOrPut(id) { createWebView(id, loadHome = !needsCookieSwap) }
         if (needsCookieSwap) {
             cookieSwapTargetId = id
@@ -975,20 +1074,26 @@ class MainActivity : Activity() {
                 )
             )
         }
-        // No reload, no pause: the target page is already online and
-        // exactly where the user left it.
-        for ((otherId, other) in webViews) placeAccountView(otherId, other)
-        saveAccounts()
-        refreshRail()
+        if (previousId != null && previousId != id) {
+            webViews[previousId]?.let { placeAccountView(previousId, it) }
+        }
+        placeAccountView(id, webView)
+        saveActiveId()
+        updateRailSelection(previousId, id)
         refreshLoadingOverlay()
-        // Frame follows the new account's Muse appearance: apply what we
-        // already know about it, then re-detect from its page.
         accountThemes[id]?.let { (dark, source) ->
             applyFrameTheme(if (source == "system") systemDark() else dark)
         }
-        mainHandler.postDelayed({
-            if (activeId == id) syncPageState(id)
-        }, 400)
+        // Only sync on existing views; new views sync after onPageFinished.
+        if (!isNewView) {
+            val account = accounts.firstOrNull { it.id == id }
+            val now = android.os.SystemClock.elapsedRealtime()
+            val needAvatar = ControlSettings.showUserAvatar &&
+                (account?.avatarBase64 == null || now - (lastAvatarCheckAt[id] ?: 0L) >= 15_000L)
+            mainHandler.postDelayed({
+                if (activeId == id) syncPageState(id, includeAvatar = needAvatar)
+            }, 350)
+        }
     }
 
     private fun activeWebView(): WebView? = activeId?.let { webViews[it] }
@@ -1008,6 +1113,8 @@ class MainActivity : Activity() {
                     .ifEmpty { "账号 ${accounts.size + 1}" }
                 val account = Account(UUID.randomUUID().toString(), name)
                 accounts.add(account)
+                saveAccounts()
+                refreshRail()
                 switchTo(account.id)
             }
         )
@@ -1066,28 +1173,24 @@ class MainActivity : Activity() {
         accountLoading.remove(account.id)
         accountThemes.remove(account.id)
         lastAvatarSourceHash.remove(account.id)
+        lastAvatarCheckAt.remove(account.id)
         avatarBitmapCache.remove(account.id)
         webViews.remove(account.id)?.let { webView ->
             container.removeView(webView)
             webView.destroy()
         }
         if (multiProfileSupported) {
-            // Removing the profile wipes that account's cookies and storage.
             ProfileStore.getInstance().deleteProfile(profileName(account.id))
         } else {
-            // Cookie-jar fallback: drop the saved jar. If the deleted
-            // account was active, forget jar ownership so the switch to
-            // the next account does not save its cookies back.
             lastSavedJar.remove(account.id)
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .remove(KEY_COOKIES_PREFIX + account.id).apply()
             if (cookieJarOwnerId == account.id) cookieJarOwnerId = null
         }
+        saveAccounts()
+        refreshRail()
         if (activeId == account.id) {
             switchTo(accounts.first().id)
-        } else {
-            saveAccounts()
-            refreshRail()
         }
     }
 
@@ -1423,33 +1526,42 @@ class MainActivity : Activity() {
         }
 
         override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
-            updateNavButtons()
+            if (!isPopup && accountId == activeId) updateNavButtons()
         }
 
         override fun onPageFinished(view: WebView, url: String?) {
-            CookieManager.getInstance().flush()
-            // Keep the active account's saved jar fresh (token rotation,
-            // fresh login) so a restart restores the latest login.
-            if (!isPopup && accountId == activeId && cookieJarOwnerId == accountId) {
-                saveCookieJar(accountId)
+            if (!multiProfileSupported) {
+                CookieManager.getInstance().flush()
+                if (!isPopup && accountId == activeId && cookieJarOwnerId == accountId) {
+                    saveCookieJar(accountId)
+                }
             }
-            updateNavButtons()
+            if (!isPopup && accountId == activeId) updateNavButtons()
             if (!pageLoadFailed && !showingError && url != null &&
                 (url.startsWith("http://") || url.startsWith("https://"))
             ) {
                 retryCount = 0
                 suppressOverlay = false
-                if (!isPopup) setAccountLoading(accountId, false)
+                if (!isPopup) {
+                    setAccountLoading(accountId, false)
+                    onAccountPageSettled(accountId)
+                }
             }
-            if (showingError && !isPopup) setAccountLoading(accountId, false)
+            if (showingError && !isPopup) {
+                setAccountLoading(accountId, false)
+                onAccountPageSettled(accountId)
+            }
             if (!pageLoadFailed && url?.contains("muse.ai") == true) {
                 injectDialogFix(view)
-                if (!isPopup) {
-                    mainHandler.postDelayed({ syncPageState(accountId) }, 1500)
+                if (!isPopup && accountId == activeId) {
+                    mainHandler.postDelayed({
+                        if (activeId == accountId) syncPageState(accountId, includeAvatar = true)
+                    }, 1200)
                 }
             }
         }
     }
+
 
     // ------------------------------------------------------ proxy detection
 
@@ -1899,11 +2011,9 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        // Every account stays online, not just the visible one.
-        for (webView in webViews.values) webView.onResume()
-        // Coming back from system settings (accessibility switch, etc.):
-        // refresh the panel status and the rail dot right away instead of
-        // showing stale "未开启" until the user taps 刷新状态.
+        // Only resume the active WebView; multi-profile background views
+        // are never paused, and cookie-jar background views must stay paused.
+        activeWebView()?.onResume()
         updateSettingsDot()
         if (panelOpen && ::settingsPanel.isInitialized &&
             lastAccessEnabled != PhoneAccessibilityService.isEnabled
@@ -1926,6 +2036,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         for (webView in webViews.values) webView.destroy()
         webViews.clear()
         super.onDestroy()
@@ -2325,8 +2436,16 @@ class MainActivity : Activity() {
             source, (source.width - size) / 2, (source.height - size) / 2, size, size
         )
         val scaled = Bitmap.createScaledBitmap(square, 128, 128, true)
+        if (square !== source && square !== scaled) square.recycle()
         val stream = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.PNG, 100, stream)
+        val format = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            Bitmap.CompressFormat.WEBP_LOSSY
+        } else {
+            @Suppress("DEPRECATION")
+            Bitmap.CompressFormat.WEBP
+        }
+        scaled.compress(format, 85, stream)
+        scaled.recycle()
         val encoded = Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
         mainHandler.post {
             val account = accounts.firstOrNull { it.id == accountId } ?: return@post
@@ -2341,12 +2460,12 @@ class MainActivity : Activity() {
     companion object {
         const val DIALOG_FIX_JS = """
 (function() {
-  if (window.__museDlgFixV2) {
-    window.__museDlgFixV2.schedule();
+  if (window.__museDlgFixV3) {
+    window.__museDlgFixV3.schedule(true);
     return;
   }
 
-  var STYLE_ID = '__muse_dlg_fix_v2_css';
+  var STYLE_ID = '__muse_dlg_fix_v3_css';
   var CSS_TEXT = [
     '[role="dialog"]:not([data-side]):not([data-radix-popper-content-wrapper] *):not([data-floating-ui-portal] *),',
     '[aria-modal="true"]:not([role="menu"]):not([role="listbox"]):not([role="tooltip"]):not([data-side]){',
@@ -2354,7 +2473,9 @@ class MainActivity : Activity() {
       'right:auto!important;bottom:auto!important;margin:0!important;',
       'translate:none!important;transform-origin:center center!important;',
       'transform:translate(-50%,-50%) scale(var(--muse-dlg-scale,1))!important;',
-      'height:auto!important;max-height:var(--muse-dlg-maxh,92dvh)!important;',
+      'min-height:0!important;',
+      'height:var(--muse-dlg-h,auto)!important;',
+      'max-height:var(--muse-dlg-maxh,88dvh)!important;',
       'box-sizing:border-box!important;overscroll-behavior:contain!important;',
     '}',
     '.muse-dlg-managed,.muse-dlg-managed *{box-sizing:border-box;}',
@@ -2362,14 +2483,47 @@ class MainActivity : Activity() {
     '.muse-dlg-scaled{',
       'width:var(--muse-dlg-w)!important;',
       'max-width:none!important;',
-      'overflow:auto!important;',
+    '}',
+    '.muse-dlg-single{',
+      'overflow-y:auto!important;overflow-x:hidden!important;',
+      '-webkit-overflow-scrolling:touch;',
+    '}',
+    '.muse-dlg-has-twocol{',
+      'overflow:hidden!important;',
+    '}',
+    '.muse-dlg-vroot{',
+      'display:flex!important;flex-direction:column!important;',
+    '}',
+    '.muse-dlg-vchain{',
+      'display:flex!important;flex-direction:column!important;',
+      'flex:1 1 auto!important;min-height:0!important;height:100%!important;',
+      'max-height:var(--muse-dlg-maxh,88dvh)!important;overflow:hidden!important;',
+    '}',
+    '.muse-dlg-twocol{',
+      'min-height:0!important;',
+      'max-height:var(--muse-dlg-pane-maxh,var(--muse-dlg-maxh,88dvh))!important;',
+      'overflow:hidden!important;',
+    '}',
+    '.muse-dlg-twocol:not(.muse-dlg-managed){',
+      'flex:1 1 auto!important;height:100%!important;',
+    '}',
+    '.muse-dlg-twocol>*{',
+      'min-height:0!important;',
+      'max-height:var(--muse-dlg-pane-maxh,var(--muse-dlg-maxh,88dvh))!important;',
+      'overflow-y:auto!important;overscroll-behavior:contain!important;',
+      '-webkit-overflow-scrolling:touch;',
+    '}',
+    '.muse-dlg-unclamp{',
+      'min-height:0!important;height:auto!important;',
     '}',
     '[role="alertdialog"],dialog[open]{',
-      'max-width:94vw;max-height:92dvh!important;',
+      'max-width:94vw;min-height:0!important;max-height:var(--muse-dlg-maxh,88dvh)!important;',
       'overflow:auto!important;box-sizing:border-box!important;',
     '}'
   ].join('');
 
+  var oldSt = document.getElementById('__muse_dlg_fix_v2_css');
+  if (oldSt) oldSt.remove();
   if (!document.getElementById(STYLE_ID)) {
     var st = document.createElement('style');
     st.id = STYLE_ID;
@@ -2378,6 +2532,10 @@ class MainActivity : Activity() {
   }
 
   var DLG_SEL = '[role="dialog"],[aria-modal="true"],[role="alertdialog"],dialog[open]';
+  var MANAGED_CLS = [
+    'muse-dlg-scaled', 'muse-dlg-single', 'muse-dlg-has-twocol',
+    'muse-dlg-vroot', 'muse-dlg-twocol'
+  ];
 
   function isExcluded(el) {
     var role = (el.getAttribute('role') || '').toLowerCase();
@@ -2388,56 +2546,150 @@ class MainActivity : Activity() {
     return false;
   }
 
-  function fitDialog(dlg) {
-    if (!dlg || !dlg.isConnected || isExcluded(dlg)) return;
-    var cs = getComputedStyle(dlg);
-    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return;
-
-    dlg.classList.remove('muse-dlg-scaled');
+  function clearSubMarks(dlg) {
+    for (var i = 0; i < MANAGED_CLS.length; i++) dlg.classList.remove(MANAGED_CLS[i]);
+    var marked = dlg.querySelectorAll('.muse-dlg-vchain,.muse-dlg-twocol,.muse-dlg-unclamp');
+    for (var j = 0; j < marked.length; j++) {
+      marked[j].classList.remove('muse-dlg-vchain', 'muse-dlg-twocol', 'muse-dlg-unclamp');
+    }
     dlg.style.removeProperty('--muse-dlg-scale');
     dlg.style.removeProperty('--muse-dlg-w');
+    dlg.style.removeProperty('--muse-dlg-h');
     dlg.style.removeProperty('--muse-dlg-maxh');
-    dlg.classList.add('muse-dlg-managed');
+    dlg.style.removeProperty('--muse-dlg-pane-maxh');
+  }
 
-    var vw = document.documentElement.clientWidth || window.innerWidth;
-    var vh = document.documentElement.clientHeight || window.innerHeight;
-    var availW = Math.max(200, Math.floor(vw * 0.94));
-    var availH = Math.max(240, Math.floor(vh * 0.92));
+  /** Neutralize viewport-height traps (min-height/height: 100dvh/100vh) inside dialog. */
+  function unclampTallContainers(root, vh, skipEl) {
+    var threshold = Math.floor(vh * 0.85);
+    var queue = [];
+    for (var k = 0; k < root.children.length; k++) queue.push({ el: root.children[k], d: 1 });
+    var head = 0;
+    while (head < queue.length && head < 80) {
+      var cur = queue[head++];
+      var el = cur.el;
+      if (el.nodeType !== 1 || el === skipEl) continue;
+      if (el.offsetHeight >= threshold) {
+        var cs = getComputedStyle(el);
+        var mh = parseFloat(cs.minHeight) || 0;
+        var h = parseFloat(cs.height) || 0;
+        if (mh >= threshold || (cs.overflowY === 'visible' && h >= threshold && el.scrollHeight <= h + 4)) {
+          el.classList.add('muse-dlg-unclamp');
+        }
+      }
+      if (cur.d < 4) {
+        for (var c = 0; c < el.children.length; c++) {
+          queue.push({ el: el.children[c], d: cur.d + 1 });
+        }
+      }
+    }
+  }
 
-    var dRect = dlg.getBoundingClientRect();
-    if (dRect.width < 40 || dRect.height < 40) return;
-
-    var maxRight = dRect.right;
-    var maxInnerW = Math.max(dRect.width, dlg.scrollWidth);
-    var hasTwoCol = false;
-    var leftColW = 0;
-
-    var nodes = dlg.querySelectorAll('div,main,section,aside,nav,form,table');
-    for (var i = 0; i < nodes.length; i++) {
-      var el = nodes[i];
-      var r = el.getBoundingClientRect();
-      if (r.width < 1 || r.height < 1) continue;
-      var ecs = getComputedStyle(el);
-      var isHScroll = ecs.overflowX === 'auto' || ecs.overflowX === 'scroll';
-      var effW = isHScroll ? r.width : Math.max(r.width, el.scrollWidth);
-      var rightEdge = r.left + effW;
-      if (rightEdge > maxRight) maxRight = rightEdge;
-      if (effW > maxInnerW) maxInnerW = effW;
-
-      if (!hasTwoCol && el.children.length >= 2 && r.height >= 160) {
+  function findTwoCol(dlg) {
+    var queue = [{ el: dlg, d: 0 }];
+    var head = 0;
+    while (head < queue.length && head < 40) {
+      var cur = queue[head++];
+      var el = cur.el;
+      if (el.children.length >= 2) {
         var cols = [];
-        for (var j = 0; j < el.children.length && cols.length < 2; j++) {
+        for (var j = 0; j < el.children.length && cols.length < 3; j++) {
           var ch = el.children[j];
+          if (ch.nodeType !== 1) continue;
           var chCs = getComputedStyle(ch);
           if (chCs.display === 'none' || chCs.position === 'absolute' || chCs.position === 'fixed') continue;
           var cr = ch.getBoundingClientRect();
-          if (cr.height >= 120 && cr.width > 0) cols.push(cr);
+          if (cr.height >= 120 && cr.width > 0) cols.push({ el: ch, r: cr });
         }
-        if (cols.length === 2 && cols[0].width >= 100 && cols[0].right <= cols[1].left + 8) {
-          hasTwoCol = true;
-          leftColW = Math.round(cols[0].width);
+        if (cols.length >= 2 && cols[0].r.width >= 100 && cols[0].r.right <= cols[1].r.left + 8) {
+          return { container: el, left: cols[0] };
         }
       }
+      if (cur.d < 4) {
+        for (var i = 0; i < el.children.length; i++) {
+          var child = el.children[i];
+          if (child.nodeType === 1) queue.push({ el: child, d: cur.d + 1 });
+        }
+      }
+    }
+    return null;
+  }
+
+  function fitDialog(dlg, force) {
+    if (!dlg || !dlg.isConnected || isExcluded(dlg)) return false;
+    var cs = getComputedStyle(dlg);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
+
+    var vw = document.documentElement.clientWidth || window.innerWidth;
+    var vh = document.documentElement.clientHeight || window.innerHeight;
+    var vpKey = vw + 'x' + vh;
+
+    /* Fast path: already fitted for this viewport and still inside bounds. */
+    if (!force && dlg.__museVp === vpKey && dlg.classList.contains('muse-dlg-managed')) {
+      var curRect = dlg.getBoundingClientRect();
+      var inBounds = curRect.top >= -1 && curRect.bottom <= vh + 1 &&
+        curRect.left >= -1 && curRect.right <= vw + 1;
+      var tw = dlg.__museTwoCol;
+      var twAlive = !tw || (tw.isConnected && tw.classList.contains('muse-dlg-twocol'));
+      if (inBounds && twAlive && dlg.scrollWidth <= dlg.clientWidth + 2) {
+        if (tw) unclampTallContainers(tw, vh, null);
+        return false;
+      }
+    }
+
+    var wasManaged = dlg.classList.contains('muse-dlg-managed');
+    clearSubMarks(dlg);
+    dlg.classList.add('muse-dlg-managed');
+
+    var availW = Math.max(200, Math.floor(vw * 0.94));
+    var availH = Math.max(240, Math.floor(vh * 0.88));
+
+    /* Clear 100dvh traps before measuring natural layout size. */
+    unclampTallContainers(dlg, vh, null);
+
+    var dRect = dlg.getBoundingClientRect();
+    if (dRect.width < 40 || dRect.height < 40) return false;
+
+    var twoColInfo = findTwoCol(dlg);
+    var hasTwoCol = !!twoColInfo;
+    var leftColW = hasTwoCol ? Math.round(twoColInfo.left.r.width) : 0;
+
+    var maxRight = dRect.right;
+    var maxInnerW = Math.max(dRect.width, dlg.scrollWidth);
+
+    /* Measure width overflow on structural containers & tables without thrashing leaf divs. */
+    var queue = [{ el: dlg, d: 0 }];
+    var head = 0;
+    while (head < queue.length && head < 120) {
+      var item = queue[head++];
+      var el = item.el;
+      if (item.d > 0) {
+        var r = el.getBoundingClientRect();
+        if (r.width >= 1 && r.height >= 1) {
+          var sw = el.scrollWidth;
+          var effW = r.width;
+          if (sw > r.width + 2) {
+            var ecs = getComputedStyle(el);
+            if (ecs.overflowX !== 'auto' && ecs.overflowX !== 'scroll') effW = sw;
+          }
+          var rightEdge = r.left + effW;
+          if (rightEdge > maxRight) maxRight = rightEdge;
+          if (effW > maxInnerW) maxInnerW = effW;
+        }
+      }
+      if (item.d < 5) {
+        for (var i = 0; i < el.children.length; i++) {
+          var ch = el.children[i];
+          if (ch.nodeType === 1) queue.push({ el: ch, d: item.d + 1 });
+        }
+      }
+    }
+    var tables = dlg.querySelectorAll('table,form');
+    for (var t = 0; t < tables.length; t++) {
+      var tr = tables[t].getBoundingClientRect();
+      var twW = Math.max(tr.width, tables[t].scrollWidth);
+      if (tr.left + twW > maxRight) maxRight = tr.left + twW;
+      if (twW > maxInnerW) maxInnerW = twW;
     }
 
     var needW = Math.ceil(Math.max(maxInnerW, maxRight - dRect.left));
@@ -2447,52 +2699,93 @@ class MainActivity : Activity() {
     }
     needW = Math.min(needW, 960);
 
-    if (needW <= availW) {
-      if (needW > dRect.width + 2) {
-        dlg.style.setProperty('--muse-dlg-w', needW + 'px');
-        dlg.style.setProperty('--muse-dlg-scale', '1');
-        dlg.style.setProperty('--muse-dlg-maxh', availH + 'px');
-        dlg.classList.add('muse-dlg-scaled');
-      }
-      return;
+    var scale = 1;
+    if (needW > availW) {
+      scale = Math.max(0.32, Math.min(1, +(availW / needW).toFixed(4)));
+      dlg.style.setProperty('--muse-dlg-w', needW + 'px');
+      dlg.classList.add('muse-dlg-scaled');
+    } else if (needW > dRect.width + 2) {
+      dlg.style.setProperty('--muse-dlg-w', needW + 'px');
+      dlg.classList.add('muse-dlg-scaled');
     }
 
-    var scale = Math.max(0.32, Math.min(1, +(availW / needW).toFixed(4)));
     var unscaledMaxH = Math.floor(availH / scale);
-    dlg.style.setProperty('--muse-dlg-w', needW + 'px');
     dlg.style.setProperty('--muse-dlg-scale', String(scale));
     dlg.style.setProperty('--muse-dlg-maxh', unscaledMaxH + 'px');
-    dlg.classList.add('muse-dlg-scaled');
+
+    if (hasTwoCol) {
+      var twEl = twoColInfo.container;
+      var leftEl = twoColInfo.left.el;
+      var leftNaturalH = Math.max(Math.ceil(leftEl.scrollHeight), Math.ceil(twoColInfo.left.r.height));
+      var chromeH = twEl === dlg ? 0 : Math.max(0, Math.round(twEl.getBoundingClientRect().top - dRect.top));
+
+      dlg.classList.add('muse-dlg-has-twocol');
+      if (twEl !== dlg) {
+        dlg.classList.add('muse-dlg-vroot');
+        var p = twEl.parentElement;
+        while (p && p !== dlg) {
+          p.classList.add('muse-dlg-vchain');
+          p = p.parentElement;
+        }
+      }
+      twEl.classList.add('muse-dlg-twocol');
+      unclampTallContainers(twEl, vh, null);
+
+      if (scale === 1) {
+        /* Lock two-column Settings height on wide screens so tab switches never jump. */
+        var targetH = Math.min(availH, Math.max(leftNaturalH + chromeH + 16, Math.min(680, availH)));
+        dlg.style.setProperty('--muse-dlg-h', targetH + 'px');
+        dlg.style.setProperty('--muse-dlg-pane-maxh', Math.max(180, targetH - chromeH) + 'px');
+      } else {
+        dlg.style.setProperty('--muse-dlg-pane-maxh', Math.max(180, unscaledMaxH - chromeH) + 'px');
+      }
+      dlg.__museTwoCol = twEl;
+    } else {
+      dlg.classList.add('muse-dlg-single');
+      dlg.__museTwoCol = null;
+    }
+
+    dlg.__museVp = vpKey;
+    return !wasManaged;
   }
 
-  function fitAll() {
+  function fitAll(force) {
+    var first = document.querySelector(DLG_SEL);
+    if (!first) return false;
     var list = document.querySelectorAll(DLG_SEL);
-    for (var i = 0; i < list.length; i++) fitDialog(list[i]);
+    var foundNew = false;
+    for (var i = 0; i < list.length; i++) {
+      if (fitDialog(list[i], force)) foundNew = true;
+    }
+    return foundNew;
   }
 
-  var rafId = 0, timerId = 0;
-  function schedule() {
+  var rafId = 0, timerId = 0, pendingForce = false;
+  function schedule(force) {
+    if (force) pendingForce = true;
     if (!rafId) {
       rafId = requestAnimationFrame(function() {
+        var doForce = pendingForce;
         rafId = 0;
-        fitAll();
-        /* Second pass only if a dialog actually exists (mount animation);
-           plain clicks with no dialog cost one query and nothing else. */
-        if (document.querySelector(DLG_SEL)) {
+        pendingForce = false;
+        var foundNew = fitAll(doForce);
+        /* Only run the 180ms settle pass on newly mounted dialogs or resize. */
+        if (foundNew || doForce) {
           clearTimeout(timerId);
-          timerId = setTimeout(fitAll, 180);
+          timerId = setTimeout(function() { fitAll(false); }, 180);
         }
       });
     }
   }
 
-  document.addEventListener('click', schedule, true);
-  window.addEventListener('resize', schedule, { passive: true });
+  document.addEventListener('click', function() { schedule(false); }, { capture: true, passive: true });
+  window.addEventListener('resize', function() { schedule(true); }, { passive: true });
 
-  window.__museDlgFixV2 = { fitAll: fitAll, schedule: schedule };
-  schedule();
+  window.__museDlgFixV3 = { fitAll: fitAll, schedule: schedule };
+  schedule(true);
 })();
 """
+
         private const val HOME_URL = "https://muse.ai/"
         private const val PREFS = "accounts"
         private const val KEY_ACCOUNTS = "accounts_json"
@@ -2589,17 +2882,16 @@ class MainActivity : Activity() {
             })()
         """.trimIndent()
 
-        // Simplified port of the desktop avatar detector (v4 evidence rules).
-        private val AVATAR_SCRIPT = """
+        // Simplified port of the desktop avatar detector (v4 evidence rules),
+        // filtering cheap attributes before getBoundingClientRect() and caching
+        // the last source URL in JS to avoid repeated Canvas PNG encodes.
+        private fun buildAvatarScript(force: Boolean): String = """
             (() => {
               const bad = /logo|favicon|emoji|sticker|badge|space-icon|game-icon|github|octocat/i;
               const candidates = [];
               const consider = (el, src) => {
                 if (!src || bad.test(src)) return;
-                const r = el.getBoundingClientRect();
-                if (r.width < 20 || r.width > 96 || r.height < 20 || r.height > 96) return;
-                if (Math.abs(r.width - r.height) > r.width * 0.35) return;
-                if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) return;
+                if (el.tagName === 'IMG' && (!el.complete || el.naturalWidth === 0)) return;
                 let ancestorText = '';
                 let node = el;
                 for (let i = 0; i < 6 && node; i++) {
@@ -2609,7 +2901,6 @@ class MainActivity : Activity() {
                   node = node.parentElement;
                 }
                 if (/message|conversation|chat-bubble|markdown|prose/i.test(ancestorText)) return;
-                if (el.closest && el.closest('[class*="message"],[class*="conversation"],[role="article"],[role="log"]')) return;
                 const text = (src + ' ' + (el.alt || '') + ' ' + ancestorText).toLowerCase();
                 if (bad.test(text)) return;
                 const accountContext = /profile|account|settings|personal|个人|账户|账号|设置|我的/.test(text);
@@ -2617,6 +2908,11 @@ class MainActivity : Activity() {
                 const avatarPath = ['/avatar/','/profile/','/photo/','/user/','/avatars/','/profiles/','/picture/']
                   .some(p => src.toLowerCase().includes(p));
                 if (!accountContext && !knownHost && !avatarPath) return;
+                if (el.closest && el.closest('[class*="message"],[class*="conversation"],[role="article"],[role="log"]')) return;
+                const r = el.getBoundingClientRect();
+                if (r.width < 20 || r.width > 96 || r.height < 20 || r.height > 96) return;
+                if (Math.abs(r.width - r.height) > r.width * 0.35) return;
+                if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) return;
                 let score = 0;
                 if (accountContext) score += 70;
                 if (knownHost) score += 60;
@@ -2626,18 +2922,23 @@ class MainActivity : Activity() {
                 else score -= 30;
                 candidates.push({ el, src, score });
               };
-              document.querySelectorAll('img').forEach(img => consider(img, img.currentSrc || img.src));
-              // Only elements with an inline background can carry an
-              // avatar image; scanning every element with
-              // getComputedStyle was a major source of jank.
-              document.querySelectorAll('[style*="background"]').forEach(el => {
-                const bg = getComputedStyle(el).backgroundImage || '';
-                const m = bg.match(/url\(["']?(https:[^"')]+)["']?\)/);
-                if (m) consider(el, m[1]);
-              });
+              const imgs = document.querySelectorAll('img');
+              for (let i = 0; i < imgs.length; i++) {
+                consider(imgs[i], imgs[i].currentSrc || imgs[i].src);
+              }
+              const bgs = document.querySelectorAll('[style*="background"]');
+              for (let i = 0; i < bgs.length; i++) {
+                const bg = bgs[i].style.backgroundImage || '';
+                const m = bg.match(/url\\(["']?(https:[^"')]+)["']?\\)/);
+                if (m) consider(bgs[i], m[1]);
+              }
               candidates.sort((a, b) => b.score - a.score);
               const best = candidates[0];
               if (!best || best.score < 60) return JSON.stringify({ url: '' });
+              if (!${if (force) "true" else "false"} && window.__museLastAvatarSrc === best.src) {
+                return JSON.stringify({ url: '' });
+              }
+              window.__museLastAvatarSrc = best.src;
               if (best.el.tagName === 'IMG') {
                 try {
                   const c = document.createElement('canvas');
@@ -2650,10 +2951,16 @@ class MainActivity : Activity() {
             })()
         """.trimIndent()
 
-        // Appearance + avatar in one evaluation (see syncPageState).
+        private val THEME_ONLY_SCRIPT =
+            "(() => JSON.stringify({t: " + THEME_SCRIPT + ", a: ''}))()"
+
         private val PAGE_STATE_SCRIPT =
             "(() => JSON.stringify({t: " + THEME_SCRIPT +
-                ", a: " + AVATAR_SCRIPT + "}))()"
+                ", a: " + buildAvatarScript(force = false) + "}))()"
+
+        private val PAGE_STATE_FORCE_AVATAR_SCRIPT =
+            "(() => JSON.stringify({t: " + THEME_SCRIPT +
+                ", a: " + buildAvatarScript(force = true) + "}))()"
     }
 }
 
