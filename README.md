@@ -14,23 +14,27 @@ one phone. It is the Android counterpart of
   左侧竖排账号头像，点哪个切换到哪个账号。
 - Each account is its own WebView signed in to muse.ai and stays signed in.
   Accounts are isolated with AndroidX WebKit multi-profile where the
-  device's WebView supports it; otherwise each account gets its own saved
-  cookie jar and switching accounts swaps the login state. Either way,
-  cookies and storage never mix between accounts.
+  device's WebView supports it: all accounts load together at startup and
+  stay online in the background, so switching is instant — no reload, no
+  sign-out. Otherwise each account gets its own saved cookie jar and
+  switching accounts swaps the login state (see Known limitations).
   每个账号是独立的 WebView，登录 muse.ai 后保持登录。设备 WebView 支持时
-  用 AndroidX WebKit 多 Profile 隔离；不支持时每个账号有自己保存的
-  Cookie 罐，切换账号时换登录状态。两种方式下 Cookie 和存储都互不干扰。
+  用 AndroidX WebKit 多 Profile 隔离：所有账号打开软件就一起加载、后台保持
+  在线，切换瞬间完成，不刷新、不掉线。不支持时每个账号有自己保存的
+  Cookie 罐，切换账号时换登录状态（见已知限制）。
 - Add accounts with the `+` button and give each a name; long-press an account
   to rename or delete it (at least one account is always kept).
   点 `+` 添加账号并起名；长按账号可改名或删除（至少保留一个）。
 - Back / forward / reload buttons; the system back key walks the page history
   first.
   后退 / 前进 / 刷新按钮；系统返回键先退网页历史。
-- Everything opens inside the app: muse.ai, sign-in redirects and links
-  all stay in the account page, never jumping to the system browser. Only
-  non-web links (phone numbers, mail, other apps) are handed to the system.
-  全部在软件页面里打开：muse.ai、登录跳转和链接都留在账号页面里，不会
-  跳系统浏览器。只有电话、邮件这类非网页链接才交系统处理。
+- muse.ai and the sign-in flow stay inside the account page. A link you
+  tap that leads elsewhere — and any download (APK, zip, PDF, ...) — opens
+  in the system browser instead, like on desktop, so it never replaces
+  the chat page or silently does nothing.
+  muse.ai 和登录流程留在软件页面里。你点开的外部链接、以及下载文件
+  （APK、zip、PDF 等）会交给系统浏览器打开，和桌面版一样，不会顶掉对话
+  页面，也不会点了没反应。
 - Microphone and camera permissions are forwarded to the page (voice input
   works) and file upload is supported.
   麦克风、相机权限会转发给网页（语音输入可用），支持文件上传。
@@ -84,8 +88,8 @@ once); after that, updates keep everything.
    打开应用，用第一个账号登录 Muse。
 2. Tap `+` on the left rail, name the account, and sign in with the next one.
    点左侧 `+`，给账号起名，再登录下一个账号。
-3. Tap an avatar to switch; every account stays signed in.
-   点头像切换账号，每个账号都保持登录。
+3. Tap an avatar to switch; every account stays signed in and online.
+   点头像切换账号，每个账号都保持登录、同时在线。
 4. Long-press an avatar to rename or delete that account. Deleting an account
    also clears its sign-in data.
    长按头像可改名或删除账号，删除会同时清除该账号的登录数据。
