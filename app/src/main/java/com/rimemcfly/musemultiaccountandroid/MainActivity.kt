@@ -2460,12 +2460,12 @@ class MainActivity : Activity() {
     companion object {
         const val DIALOG_FIX_JS = """
 (function() {
-  if (window.__museDlgFixV3) {
-    window.__museDlgFixV3.schedule(true);
+  if (window.__museDlgFixV4) {
+    window.__museDlgFixV4.schedule(true);
     return;
   }
 
-  var STYLE_ID = '__muse_dlg_fix_v3_css';
+  var STYLE_ID = '__muse_dlg_fix_v4_css';
   var CSS_TEXT = [
     '[role="dialog"]:not([data-side]):not([data-radix-popper-content-wrapper] *):not([data-floating-ui-portal] *),',
     '[aria-modal="true"]:not([role="menu"]):not([role="listbox"]):not([role="tooltip"]):not([data-side]){',
@@ -2473,9 +2473,10 @@ class MainActivity : Activity() {
       'right:auto!important;bottom:auto!important;margin:0!important;',
       'translate:none!important;transform-origin:center center!important;',
       'transform:translate(-50%,-50%) scale(var(--muse-dlg-scale,1))!important;',
-      'min-height:0!important;',
-      'height:var(--muse-dlg-h,auto)!important;',
+      'min-height:0!important;height:auto!important;',
       'max-height:var(--muse-dlg-maxh,88dvh)!important;',
+      'overflow-y:auto!important;overflow-x:hidden!important;',
+      'display:flex!important;flex-direction:column!important;',
       'box-sizing:border-box!important;overscroll-behavior:contain!important;',
     '}',
     '.muse-dlg-managed,.muse-dlg-managed *{box-sizing:border-box;}',
@@ -2484,34 +2485,9 @@ class MainActivity : Activity() {
       'width:var(--muse-dlg-w)!important;',
       'max-width:none!important;',
     '}',
-    '.muse-dlg-single{',
-      'overflow-y:auto!important;overflow-x:hidden!important;',
-      '-webkit-overflow-scrolling:touch;',
-    '}',
-    '.muse-dlg-has-twocol{',
-      'overflow:hidden!important;',
-    '}',
-    '.muse-dlg-vroot{',
-      'display:flex!important;flex-direction:column!important;',
-    '}',
-    '.muse-dlg-vchain{',
-      'display:flex!important;flex-direction:column!important;',
-      'flex:1 1 auto!important;min-height:0!important;height:100%!important;',
-      'max-height:var(--muse-dlg-maxh,88dvh)!important;overflow:hidden!important;',
-    '}',
-    '.muse-dlg-twocol{',
-      'min-height:0!important;',
-      'max-height:var(--muse-dlg-pane-maxh,var(--muse-dlg-maxh,88dvh))!important;',
-      'overflow:hidden!important;',
-    '}',
-    '.muse-dlg-twocol:not(.muse-dlg-managed){',
-      'flex:1 1 auto!important;height:100%!important;',
-    '}',
-    '.muse-dlg-twocol>*{',
-      'min-height:0!important;',
-      'max-height:var(--muse-dlg-pane-maxh,var(--muse-dlg-maxh,88dvh))!important;',
-      'overflow-y:auto!important;overscroll-behavior:contain!important;',
-      '-webkit-overflow-scrolling:touch;',
+    '.muse-dlg-managed>*{',
+      'flex:0 1 auto!important;min-height:0!important;',
+      'max-height:var(--muse-dlg-maxh,88dvh)!important;',
     '}',
     '.muse-dlg-unclamp{',
       'min-height:0!important;height:auto!important;',
@@ -2522,8 +2498,10 @@ class MainActivity : Activity() {
     '}'
   ].join('');
 
-  var oldSt = document.getElementById('__muse_dlg_fix_v2_css');
-  if (oldSt) oldSt.remove();
+  ['__muse_dlg_fix_v2_css', '__muse_dlg_fix_v3_css'].forEach(function(id) {
+    var oldSt = document.getElementById(id);
+    if (oldSt) oldSt.remove();
+  });
   if (!document.getElementById(STYLE_ID)) {
     var st = document.createElement('style');
     st.id = STYLE_ID;
@@ -2532,10 +2510,7 @@ class MainActivity : Activity() {
   }
 
   var DLG_SEL = '[role="dialog"],[aria-modal="true"],[role="alertdialog"],dialog[open]';
-  var MANAGED_CLS = [
-    'muse-dlg-scaled', 'muse-dlg-single', 'muse-dlg-has-twocol',
-    'muse-dlg-vroot', 'muse-dlg-twocol'
-  ];
+  var MANAGED_CLS = ['muse-dlg-scaled'];
 
   function isExcluded(el) {
     var role = (el.getAttribute('role') || '').toLowerCase();
@@ -2548,9 +2523,9 @@ class MainActivity : Activity() {
 
   function clearSubMarks(dlg) {
     for (var i = 0; i < MANAGED_CLS.length; i++) dlg.classList.remove(MANAGED_CLS[i]);
-    var marked = dlg.querySelectorAll('.muse-dlg-vchain,.muse-dlg-twocol,.muse-dlg-unclamp');
+    var marked = dlg.querySelectorAll('.muse-dlg-unclamp');
     for (var j = 0; j < marked.length; j++) {
-      marked[j].classList.remove('muse-dlg-vchain', 'muse-dlg-twocol', 'muse-dlg-unclamp');
+      marked[j].classList.remove('muse-dlg-unclamp');
     }
     dlg.style.removeProperty('--muse-dlg-scale');
     dlg.style.removeProperty('--muse-dlg-w');
@@ -2622,21 +2597,6 @@ class MainActivity : Activity() {
 
     var vw = document.documentElement.clientWidth || window.innerWidth;
     var vh = document.documentElement.clientHeight || window.innerHeight;
-    var vpKey = vw + 'x' + vh;
-
-    /* Fast path: already fitted for this viewport and still inside bounds. */
-    if (!force && dlg.__museVp === vpKey && dlg.classList.contains('muse-dlg-managed')) {
-      var curRect = dlg.getBoundingClientRect();
-      var inBounds = curRect.top >= -1 && curRect.bottom <= vh + 1 &&
-        curRect.left >= -1 && curRect.right <= vw + 1;
-      var tw = dlg.__museTwoCol;
-      var twAlive = !tw || (tw.isConnected && tw.classList.contains('muse-dlg-twocol'));
-      if (inBounds && twAlive && dlg.scrollWidth <= dlg.clientWidth + 2) {
-        if (tw) unclampTallContainers(tw, vh, null);
-        return false;
-      }
-    }
-
     var wasManaged = dlg.classList.contains('muse-dlg-managed');
     clearSubMarks(dlg);
     dlg.classList.add('muse-dlg-managed');
@@ -2713,75 +2673,41 @@ class MainActivity : Activity() {
     dlg.style.setProperty('--muse-dlg-scale', String(scale));
     dlg.style.setProperty('--muse-dlg-maxh', unscaledMaxH + 'px');
 
-    if (hasTwoCol) {
-      var twEl = twoColInfo.container;
-      var leftEl = twoColInfo.left.el;
-      var leftNaturalH = Math.max(Math.ceil(leftEl.scrollHeight), Math.ceil(twoColInfo.left.r.height));
-      var chromeH = twEl === dlg ? 0 : Math.max(0, Math.round(twEl.getBoundingClientRect().top - dRect.top));
-
-      dlg.classList.add('muse-dlg-has-twocol');
-      if (twEl !== dlg) {
-        dlg.classList.add('muse-dlg-vroot');
-        var p = twEl.parentElement;
-        while (p && p !== dlg) {
-          p.classList.add('muse-dlg-vchain');
-          p = p.parentElement;
-        }
-      }
-      twEl.classList.add('muse-dlg-twocol');
-      unclampTallContainers(twEl, vh, null);
-
-      if (scale === 1) {
-        /* Lock two-column Settings height on wide screens so tab switches never jump. */
-        var targetH = Math.min(availH, Math.max(leftNaturalH + chromeH + 16, Math.min(680, availH)));
-        dlg.style.setProperty('--muse-dlg-h', targetH + 'px');
-        dlg.style.setProperty('--muse-dlg-pane-maxh', Math.max(180, targetH - chromeH) + 'px');
-      } else {
-        dlg.style.setProperty('--muse-dlg-pane-maxh', Math.max(180, unscaledMaxH - chromeH) + 'px');
-      }
-      dlg.__museTwoCol = twEl;
-    } else {
-      dlg.classList.add('muse-dlg-single');
-      dlg.__museTwoCol = null;
-    }
-
-    dlg.__museVp = vpKey;
     return !wasManaged;
   }
 
   function fitAll(force) {
-    var first = document.querySelector(DLG_SEL);
-    if (!first) return false;
     var list = document.querySelectorAll(DLG_SEL);
-    var foundNew = false;
-    for (var i = 0; i < list.length; i++) {
-      if (fitDialog(list[i], force)) foundNew = true;
-    }
-    return foundNew;
+    for (var i = 0; i < list.length; i++) fitDialog(list[i], force);
+    return list.length > 0;
   }
 
   var rafId = 0, timerId = 0, pendingForce = false;
   function schedule(force) {
     if (force) pendingForce = true;
-    if (!rafId) {
-      rafId = requestAnimationFrame(function() {
-        var doForce = pendingForce;
-        rafId = 0;
-        pendingForce = false;
-        var foundNew = fitAll(doForce);
-        /* Only run the 180ms settle pass on newly mounted dialogs or resize. */
-        if (foundNew || doForce) {
-          clearTimeout(timerId);
-          timerId = setTimeout(function() { fitAll(false); }, 180);
-        }
-      });
-    }
+    if (rafId) return;
+    var ran = false;
+    var run = function() {
+      if (ran) return;
+      ran = true;
+      rafId = 0;
+      var doForce = pendingForce;
+      pendingForce = false;
+      var hasDialog = fitAll(doForce);
+      /* Second pass after async content settles; no dialog, no timer. */
+      if (hasDialog) {
+        clearTimeout(timerId);
+        timerId = setTimeout(function() { fitAll(false); }, 180);
+      }
+    };
+    rafId = requestAnimationFrame(run);
+    setTimeout(run, 80);
   }
 
   document.addEventListener('click', function() { schedule(false); }, { capture: true, passive: true });
   window.addEventListener('resize', function() { schedule(true); }, { passive: true });
 
-  window.__museDlgFixV3 = { fitAll: fitAll, schedule: schedule };
+  window.__museDlgFixV4 = { fitAll: fitAll, schedule: schedule };
   schedule(true);
 })();
 """
