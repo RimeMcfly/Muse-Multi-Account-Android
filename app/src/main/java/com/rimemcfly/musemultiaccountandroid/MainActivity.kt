@@ -526,6 +526,40 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * The one piece of CSS the native page still needs: Muse's
+     * Settings dialog anchors itself to the bottom-right in this
+     * WebView and lands off-screen. Centre dialogs and cap them to
+     * the screen; everything else about the page stays native.
+     * Injected once per page load — no observer, no timer.
+     */
+    private fun injectDialogFix(webView: WebView) {
+        webView.evaluateJavascript(
+            """
+            (() => {
+              const ID = 'muse-multiaccount-dialog-fix';
+              if (document.getElementById(ID)) return;
+              const style = document.createElement('style');
+              style.id = ID;
+              style.textContent =
+                '[role="dialog"],[aria-modal="true"]{' +
+                'position:fixed!important;left:50%!important;top:50%!important;' +
+                'right:auto!important;bottom:auto!important;margin:0!important;' +
+                'transform:translate(-50%,-50%)!important;' +
+                'width:min(640px,94vw)!important;height:auto!important;' +
+                'max-width:94vw!important;max-height:92dvh!important;' +
+                'overflow:auto!important;overscroll-behavior:contain!important;' +
+                'box-sizing:border-box!important}' +
+                '[role="alertdialog"],dialog{' +
+                'max-width:94vw!important;max-height:92dvh!important;' +
+                'overflow:auto!important;box-sizing:border-box!important}';
+              (document.head || document.documentElement).appendChild(style);
+            })()
+            """.trimIndent(),
+            null
+        )
+    }
+
     private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1428,6 +1462,7 @@ class MainActivity : Activity() {
             }
             if (showingError && !isPopup) setAccountLoading(accountId, false)
             if (!pageLoadFailed && url?.contains("muse.ai") == true) {
+                injectDialogFix(view)
                 if (!isPopup) {
                     mainHandler.postDelayed({ syncPageState(accountId) }, 1500)
                 }
