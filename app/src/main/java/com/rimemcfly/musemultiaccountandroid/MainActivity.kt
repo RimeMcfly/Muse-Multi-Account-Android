@@ -10,6 +10,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -105,7 +106,32 @@ class MainActivity : Activity() {
     private lateinit var backButton: View
     private lateinit var forwardButton: View
 
+    // Frame appearance follows the active account's Muse page (like the
+    // desktop app), not just the system night mode. palette holds the
+    // current desktop colours; themedColor() resolves R.color.* through it.
+    private data class Palette(
+        val appBg: Int, val railBg: Int, val cardBg: Int, val border: Int,
+        val text: Int, val muted: Int, val buttonBg: Int, val buttonHover: Int,
+        val primary: Int, val active: Int, val danger: Int
+    )
+
+    private var frameDark: Boolean = false
+    private var palette: Palette = LIGHT_PALETTE
+    /** accountId -> (isDark, source) last detected, for instant switching. */
+    private val accountThemes = mutableMapOf<String, Pair<Boolean, String>>()
+    private var themeSyncInFlight = false
+    private val themeSync = object : Runnable {
+        override fun run() {
+            activeId?.let { accountId ->
+                webViews[accountId]?.let { injectPageFix(it) }
+                detectFrameTheme(accountId)
+            }
+            mainHandler.postDelayed(this, 2_000)
+        }
+    }
+
     @Volatile private var proxyDetecting = false
+    private val proxyDetectCallbacks = mutableListOf<(String?) -> Unit>()
     private var proxyInputRef: EditText? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingPermissionRequest: PermissionRequest? = null
@@ -120,19 +146,33 @@ class MainActivity : Activity() {
         McpServer.confirmHandler = { action -> confirmControlAction(action) }
         McpServer.start(this)
         loadAccounts()
+        // Start in the appearance Muse had last time (or the system one
+        // when Muse follows the system), so the frame does not flash.
+        frameDark = initialFrameDark()
+        palette = if (frameDark) DARK_PALETTE else LIGHT_PALETTE
         buildUi()
+        applyWindowColors()
         val startId = activeId?.takeIf { id -> accounts.any { it.id == id } }
             ?: accounts.first().id
         switchTo(startId)
         mainHandler.postDelayed(avatarRefresh, 30_000)
+        mainHandler.postDelayed(themeSync, 2_000)
     }
+
+    /** AlertDialog in the frame's current (Muse) appearance. */
+    private fun dialogBuilder(): AlertDialog.Builder = AlertDialog.Builder(
+        this,
+        if (frameDark) android.R.style.Theme_Material_Dialog_NoActionBar
+        else android.R.style.Theme_Material_Light_Dialog_NoActionBar
+    )
 
     /** Per-action confirmation dialog, called from the MCP server thread. */
     private fun confirmControlAction(action: String): Boolean {
         val latch = java.util.concurrent.CountDownLatch(1)
         var allowed = false
+        var dialog: AlertDialog? = null
         mainHandler.post {
-            AlertDialog.Builder(this)
+            dialog = dialogBuilder()
                 .setTitle("Muse 想操控手机")
                 .setMessage("$action\n\n每个账号的 Muse 共用同一条通道。允许吗？")
                 .setPositiveButton("允许") { _, _ -> allowed = true; latch.countDown() }
@@ -140,7 +180,13 @@ class MainActivity : Activity() {
                 .setOnCancelListener { latch.countDown() }
                 .show()
         }
-        latch.await(30, java.util.concurrent.TimeUnit.SECONDS)
+        val answered = latch.await(30, java.util.concurrent.TimeUnit.SECONDS)
+        if (!answered) {
+            // Timed out = denied; take the dialog down so a late tap
+            // cannot look like it approved something already refused.
+            mainHandler.post { dialog?.dismiss() }
+            return false
+        }
         return allowed
     }
 
@@ -151,21 +197,222 @@ class MainActivity : Activity() {
     private fun roundedBg(colorRes: Int, radiusDp: Int, strokeRes: Int? = null): GradientDrawable =
         GradientDrawable().apply {
             cornerRadius = dp(radiusDp).toFloat()
-            setColor(getColor(colorRes))
-            if (strokeRes != null) setStroke(dp(1), getColor(strokeRes))
+            setColor(themedColor(colorRes))
+            if (strokeRes != null) setStroke(dp(1), themedColor(strokeRes))
         }
 
     private fun circleBg(colorRes: Int, strokeRes: Int? = null, strokeDp: Int = 1): GradientDrawable =
         GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor(getColor(colorRes))
-            if (strokeRes != null) setStroke(dp(strokeDp), getColor(strokeRes))
+            setColor(themedColor(colorRes))
+            if (strokeRes != null) setStroke(dp(strokeDp), themedColor(strokeRes))
         }
+
+    /** Resolve a chrome colour through the current Muse-appearance palette. */
+    private fun themedColor(res: Int): Int = when (res) {
+        R.color.app_bg, R.color.panel_background -> palette.appBg
+        R.color.rail_bg, R.color.rail_background -> palette.railBg
+        R.color.card_bg, R.color.card_background -> palette.cardBg
+        R.color.border_color, R.color.rail_divider -> palette.border
+        R.color.text_color, R.color.rail_text -> palette.text
+        R.color.muted_color -> palette.muted
+        R.color.button_bg, R.color.icon_background -> palette.buttonBg
+        R.color.button_hover -> palette.buttonHover
+        R.color.primary_color -> palette.primary
+        R.color.active_color, R.color.avatar_selected_ring -> palette.active
+        R.color.danger_color -> palette.danger
+        else -> getColor(res) // avatar fallbacks, status dot, white: same both ways
+    }
+
+    private fun systemDark(): Boolean =
+        (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+
+    private fun initialFrameDark(): Boolean = when {
+        ControlSettings.lastFrameThemeSource == "system" -> systemDark()
+        ControlSettings.lastFrameTheme == "dark" -> true
+        ControlSettings.lastFrameTheme == "light" -> false
+        else -> systemDark()
+    }
+
+    private fun applyWindowColors() {
+        window.statusBarColor = palette.railBg
+        window.navigationBarColor = palette.railBg
+        window.setBackgroundDrawable(ColorDrawable(palette.railBg))
+        @Suppress("DEPRECATION")
+        var flags = window.decorView.systemUiVisibility
+        flags = if (frameDark) {
+            flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv() and
+                View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
+        } else {
+            flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+                View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        }
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility = flags
+    }
+
+    /**
+     * Switch the whole frame (rail, cards, buttons, settings panel, loading
+     * cover, status bar) to the given appearance. Only the native chrome is
+     * rebuilt: WebViews are detached and re-attached untouched, so pages do
+     * not reload and logins are kept.
+     */
+    private fun applyFrameTheme(dark: Boolean) {
+        if (dark == frameDark && ::container.isInitialized) {
+            applyWindowColors()
+            return
+        }
+        frameDark = dark
+        palette = if (dark) DARK_PALETTE else LIGHT_PALETTE
+        if (!::container.isInitialized) return
+        val wasPanelOpen = panelOpen
+        val panelScrollY = if (wasPanelOpen) settingsPanel.scrollY else 0
+        val proxyDraft = if (wasPanelOpen) proxyInputRef?.text?.toString() else null
+        val detached = webViews.values.toList()
+        for (webView in detached) {
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.setBackgroundColor(palette.appBg)
+        }
+        buildUi()
+        for ((id, webView) in webViews) {
+            webView.visibility = if (id == activeId) View.VISIBLE else View.GONE
+            container.addView(
+                webView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+        applyWindowColors()
+        refreshLoadingOverlay()
+        if (wasPanelOpen) {
+            openSettingsPanel()
+            if (proxyDraft != null) proxyInputRef?.setText(proxyDraft)
+            settingsPanel.post { settingsPanel.scrollTo(0, panelScrollY) }
+        }
+    }
+
+    /**
+     * Detect the active account's Muse appearance (same logic as the
+     * desktop app) and sync the frame to it. An explicit Muse light/dark
+     * choice wins over the system; "system" in Muse means follow Android.
+     */
+    private fun detectFrameTheme(accountId: String) {
+        if (themeSyncInFlight || accountId != activeId) return
+        val webView = webViews[accountId] ?: return
+        val url = webView.url ?: return
+        if (!url.contains("muse.ai")) return
+        themeSyncInFlight = true
+        webView.evaluateJavascript(THEME_SCRIPT) { result ->
+            themeSyncInFlight = false
+            if (accountId != activeId) return@evaluateJavascript
+            val parts = (result ?: "").trim().trim('"').split("|")
+            val theme = parts.getOrNull(0)?.takeIf { it == "dark" || it == "light" }
+            val stored = parts.getOrNull(1)?.takeIf { it.isNotEmpty() }
+            val source: String
+            val dark: Boolean
+            if (stored == "system") {
+                source = "system"
+                dark = systemDark()
+            } else {
+                if (theme == null) return@evaluateJavascript
+                source = theme
+                dark = theme == "dark"
+            }
+            accountThemes[accountId] = dark to source
+            ControlSettings.setLastFrameTheme(
+                theme ?: if (dark) "dark" else "light", source
+            )
+            applyFrameTheme(dark)
+        }
+    }
+
+    /**
+     * Make muse.ai lay out as a desktop page and keep its dialogs (the
+     * in-page Settings sheet especially) fully on screen.
+     *
+     * Viewport: force a desktop layout width, scaled to fit the WebView.
+     *  - WebView at least 1280dp wide: already desktop width, leave the
+     *    page at device-width / scale 1 (no shrinking).
+     *  - 600dp and up (landscape tablet/phone): width=1280 with
+     *    initial-scale = widthDp/1280, so the full desktop layout fits;
+     *    on the reported ~1200dp-wide screen that is scale ~0.94, text
+     *    stays readable.
+     *  - Under 600dp (portrait phone): width=1024 instead, so text does
+     *    not shrink to a quarter; the dialog CSS below still keeps
+     *    Settings complete and scrollable.
+     * A MutationObserver on <head> plus a 1s re-check re-applies the meta
+     * if the SPA rewrites it. The CSS caps dialog size to the viewport
+     * with internal scrolling, so no dialog is cut off at the bottom.
+     */
+    private fun injectPageFix(webView: WebView) {
+        val url = webView.url ?: return
+        if (!url.contains("muse.ai")) return
+        val density = resources.displayMetrics.density
+        val widthDp = if (webView.width > 0) {
+            webView.width / density
+        } else {
+            resources.displayMetrics.widthPixels / density - 76f
+        }
+        val viewport = when {
+            widthDp >= 1280f -> "width=device-width, initial-scale=1"
+            widthDp >= 600f ->
+                "width=1280, initial-scale=${widthDp / 1280f}, " +
+                    "maximum-scale=5, user-scalable=yes"
+            else ->
+                "width=1024, initial-scale=${widthDp / 1024f}, " +
+                    "maximum-scale=5, user-scalable=yes"
+        }
+        webView.evaluateJavascript(pageFixScript(viewport), null)
+    }
+
+    private fun pageFixScript(viewport: String): String = """
+        (() => {
+          const content = '$viewport';
+          const apply = () => {
+            let meta = document.querySelector('meta[name="viewport"]');
+            if (!meta) {
+              meta = document.createElement('meta');
+              meta.name = 'viewport';
+              (document.head || document.documentElement).appendChild(meta);
+            }
+            if (meta.getAttribute('content') !== content) {
+              meta.setAttribute('content', content);
+            }
+            if (!document.getElementById('muse-multiaccount-dialog-fix')) {
+              const style = document.createElement('style');
+              style.id = 'muse-multiaccount-dialog-fix';
+              style.textContent =
+                '[role="dialog"],[role="alertdialog"],[aria-modal="true"],dialog{' +
+                'max-width:96vw!important;max-height:92vh!important;' +
+                'overflow:auto!important;overscroll-behavior:contain!important;' +
+                'box-sizing:border-box!important;-webkit-overflow-scrolling:touch}';
+              (document.head || document.documentElement).appendChild(style);
+            }
+          };
+          apply();
+          if (!window.__museMultiAccountFix) {
+            window.__museMultiAccountFix = true;
+            const start = () => {
+              if (document.head) {
+                new MutationObserver(apply).observe(document.head, {
+                  childList: true, subtree: true, attributes: true,
+                  attributeFilter: ['content']
+                });
+              }
+            };
+            start();
+            setInterval(apply, 1000);
+          }
+        })()
+    """.trimIndent()
 
     private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(getColor(R.color.app_bg))
+            setBackgroundColor(themedColor(R.color.app_bg))
         }
 
         // Rail: 76dp wide, 12dp vertical padding, 10dp gaps, 1dp right
@@ -175,7 +422,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(dp(76), ViewGroup.LayoutParams.MATCH_PARENT)
             setPadding(0, dp(12), 0, dp(12))
-            setBackgroundColor(getColor(R.color.rail_bg))
+            setBackgroundColor(themedColor(R.color.rail_bg))
         }
 
         val scroll = CappedScrollView(this, dp(340)).apply {
@@ -199,7 +446,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(dp(58), dp(56))
                 .apply { topMargin = dp(10) }
             background = RippleDrawable(
-                ColorStateList.valueOf(getColor(R.color.border_color)),
+                ColorStateList.valueOf(themedColor(R.color.border_color)),
                 roundedBg(R.color.button_bg, 14, R.color.border_color),
                 roundedBg(android.R.color.white, 14)
             )
@@ -214,14 +461,14 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
-        settingsInner.addView(RailIconView(this, RailIconView.MONITOR, getColor(R.color.muted_color)).apply {
+        settingsInner.addView(RailIconView(this, RailIconView.MONITOR, themedColor(R.color.muted_color)).apply {
             layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
         })
         settingsInner.addView(TextView(this).apply {
             text = "设置"
             textSize = 11f
             gravity = Gravity.CENTER
-            setTextColor(getColor(R.color.muted_color))
+            setTextColor(themedColor(R.color.muted_color))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(2) }
@@ -244,7 +491,7 @@ class MainActivity : Activity() {
         rail.addView(View(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(34), dp(1))
                 .apply { topMargin = dp(2); bottomMargin = dp(2) }
-            setBackgroundColor(getColor(R.color.border_color))
+            setBackgroundColor(themedColor(R.color.border_color))
         })
 
         backButton = circleRailButton(RailIconView.BACK) { activeWebView()?.goBack() }
@@ -265,7 +512,7 @@ class MainActivity : Activity() {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
             )
-            setBackgroundColor(getColor(R.color.app_bg))
+            setBackgroundColor(themedColor(R.color.app_bg))
         }
         // Loading cover over the web area: app_bg + spinner, so the page
         // area never flashes white before the first frame. Sits below the
@@ -274,7 +521,7 @@ class MainActivity : Activity() {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
             )
-            setBackgroundColor(getColor(R.color.app_bg))
+            setBackgroundColor(themedColor(R.color.app_bg))
             isClickable = true
             isFocusable = true
             val center = LinearLayout(this@MainActivity).apply {
@@ -288,14 +535,14 @@ class MainActivity : Activity() {
             center.addView(ProgressBar(this@MainActivity).apply {
                 isIndeterminate = true
                 indeterminateTintList =
-                    ColorStateList.valueOf(getColor(R.color.active_color))
+                    ColorStateList.valueOf(themedColor(R.color.active_color))
                 layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
             })
             center.addView(TextView(this@MainActivity).apply {
                 text = "正在加载…"
                 textSize = 13f
                 gravity = Gravity.CENTER
-                setTextColor(getColor(R.color.muted_color))
+                setTextColor(themedColor(R.color.muted_color))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
@@ -309,7 +556,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.MATCH_PARENT, 1f
             )
-            setBackgroundColor(getColor(R.color.app_bg))
+            setBackgroundColor(themedColor(R.color.app_bg))
             addView(container)
             addView(loadingOverlay)
             addView(settingsPanel)
@@ -318,7 +565,7 @@ class MainActivity : Activity() {
         root.addView(rail)
         root.addView(View(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(1), ViewGroup.LayoutParams.MATCH_PARENT)
-            setBackgroundColor(getColor(R.color.border_color))
+            setBackgroundColor(themedColor(R.color.border_color))
         })
         root.addView(content)
         setContentView(root)
@@ -331,14 +578,14 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
                 .apply { topMargin = dp(10) }
             background = RippleDrawable(
-                ColorStateList.valueOf(getColor(R.color.border_color)),
+                ColorStateList.valueOf(themedColor(R.color.border_color)),
                 circleBg(R.color.button_bg, R.color.border_color),
                 circleBg(android.R.color.white)
             )
             isClickable = true
             isFocusable = true
             setOnClickListener { onClick() }
-            addView(RailIconView(this@MainActivity, kind, getColor(R.color.muted_color)).apply {
+            addView(RailIconView(this@MainActivity, kind, themedColor(R.color.muted_color)).apply {
                 layoutParams = FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER)
             })
         }
@@ -408,7 +655,7 @@ class MainActivity : Activity() {
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
                 if (selected) typeface = Typeface.DEFAULT_BOLD
-                setTextColor(getColor(if (selected) R.color.text_color else R.color.muted_color))
+                setTextColor(themedColor(if (selected) R.color.text_color else R.color.muted_color))
                 layoutParams = LinearLayout.LayoutParams(
                     dp(60), ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { topMargin = dp(3) }
@@ -525,6 +772,17 @@ class MainActivity : Activity() {
         saveAccounts()
         refreshRail()
         refreshLoadingOverlay()
+        // Frame follows the new account's Muse appearance: apply what we
+        // already know about it, then re-detect from its page.
+        accountThemes[id]?.let { (dark, source) ->
+            applyFrameTheme(if (source == "system") systemDark() else dark)
+        }
+        mainHandler.postDelayed({
+            if (activeId == id) {
+                webViews[id]?.let { injectPageFix(it) }
+                detectFrameTheme(id)
+            }
+        }, 400)
     }
 
     private fun activeWebView(): WebView? = activeId?.let { webViews[it] }
@@ -535,7 +793,7 @@ class MainActivity : Activity() {
             setText("账号 ${accounts.size + 1}")
             setSelection(text.length)
         }
-        AlertDialog.Builder(this)
+        dialogBuilder()
             .setTitle("添加账号")
             .setView(input)
             .setPositiveButton("添加") { _, _ ->
@@ -550,7 +808,7 @@ class MainActivity : Activity() {
     }
 
     private fun showAccountMenu(account: Account) {
-        AlertDialog.Builder(this)
+        dialogBuilder()
             .setTitle(account.name)
             .setItems(arrayOf("改名", "删除账号")) { _, which ->
                 when (which) {
@@ -566,7 +824,7 @@ class MainActivity : Activity() {
             setText(account.name)
             setSelection(text.length)
         }
-        AlertDialog.Builder(this)
+        dialogBuilder()
             .setTitle("改名")
             .setView(input)
             .setPositiveButton("保存") { _, _ ->
@@ -586,7 +844,7 @@ class MainActivity : Activity() {
             Toast.makeText(this, "至少保留一个账号", Toast.LENGTH_SHORT).show()
             return
         }
-        AlertDialog.Builder(this)
+        dialogBuilder()
             .setTitle("删除账号")
             .setMessage("删除「${account.name}」？该账号的登录状态会被清除。")
             .setPositiveButton("删除") { _, _ -> deleteAccount(account) }
@@ -597,6 +855,7 @@ class MainActivity : Activity() {
     private fun deleteAccount(account: Account) {
         accounts.remove(account)
         accountLoading.remove(account.id)
+        accountThemes.remove(account.id)
         webViews.remove(account.id)?.let { webView ->
             container.removeView(webView)
             webView.destroy()
@@ -632,7 +891,7 @@ class MainActivity : Activity() {
         )
         // Dark (or light, per system) before the first page frame, never
         // the WebView default white.
-        webView.setBackgroundColor(getColor(R.color.app_bg))
+        webView.setBackgroundColor(themedColor(R.color.app_bg))
         accountLoading[accountId] = true
         with(webView.settings) {
             javaScriptEnabled = true
@@ -773,7 +1032,32 @@ class MainActivity : Activity() {
             error: WebResourceError
         ) {
             if (!request.isForMainFrame) return
-            val failedUrl = request.url.toString()
+            handleMainFrameFailure(view, request.url.toString())
+        }
+
+        override fun onReceivedHttpError(
+            view: WebView,
+            request: WebResourceRequest,
+            errorResponse: android.webkit.WebResourceResponse
+        ) {
+            // A 5xx document is a failed load even though the network
+            // worked; show the retry/error flow instead of a raw server
+            // page. 4xx is left alone (the page may still be usable).
+            if (!request.isForMainFrame) return
+            if (errorResponse.statusCode < 500) return
+            handleMainFrameFailure(view, request.url.toString())
+        }
+
+        override fun onReceivedSslError(
+            view: WebView,
+            handler: android.webkit.SslErrorHandler,
+            error: android.net.http.SslError
+        ) {
+            handler.cancel()
+            handleMainFrameFailure(view, error.url ?: HOME_URL)
+        }
+
+        private fun handleMainFrameFailure(view: WebView, failedUrl: String) {
             if (failedUrl.startsWith("data:") || failedUrl.startsWith("about:")) return
             pageLoadFailed = true
             suppressOverlay = true
@@ -838,8 +1122,12 @@ class MainActivity : Activity() {
                 if (!isPopup) setAccountLoading(accountId, false)
             }
             if (showingError && !isPopup) setAccountLoading(accountId, false)
-            if (!isPopup && !pageLoadFailed && url?.contains("muse.ai") == true) {
-                mainHandler.postDelayed({ captureAvatar(accountId) }, 1500)
+            if (!pageLoadFailed && url?.contains("muse.ai") == true) {
+                injectPageFix(view)
+                if (!isPopup) {
+                    detectFrameTheme(accountId)
+                    mainHandler.postDelayed({ captureAvatar(accountId) }, 1500)
+                }
             }
         }
     }
@@ -855,11 +1143,13 @@ class MainActivity : Activity() {
      * handshake to check the proxy can reach the auth host.
      */
     private fun autoDetectProxy(onResult: (String?) -> Unit) {
-        if (proxyDetecting) {
-            onResult(null)
-            return
+        // Concurrent callers (error flow + Settings button) share one scan
+        // and all get the real result, never a premature "not found".
+        synchronized(proxyDetectCallbacks) {
+            proxyDetectCallbacks.add(onResult)
+            if (proxyDetecting) return
+            proxyDetecting = true
         }
-        proxyDetecting = true
         ControlSettings.setAutoProxyTried()
         thread(name = "proxy-detect") {
             val found = try {
@@ -868,7 +1158,12 @@ class MainActivity : Activity() {
                 null
             }
             mainHandler.post {
-                proxyDetecting = false
+                val callbacks: List<(String?) -> Unit>
+                synchronized(proxyDetectCallbacks) {
+                    proxyDetecting = false
+                    callbacks = proxyDetectCallbacks.toList()
+                    proxyDetectCallbacks.clear()
+                }
                 if (found != null) {
                     ControlSettings.setProxy(found)
                     applyProxy(found)
@@ -877,7 +1172,7 @@ class MainActivity : Activity() {
                         this, "已自动使用本机代理 $found", Toast.LENGTH_LONG
                     ).show()
                 }
-                onResult(found)
+                for (callback in callbacks) callback(found)
             }
         }
     }
@@ -990,7 +1285,7 @@ class MainActivity : Activity() {
     )
 
     private fun inAppPageHtml(title: String, bodyHtml: String): String {
-        fun hex(res: Int) = String.format("#%06X", 0xFFFFFF and getColor(res))
+        fun hex(res: Int) = String.format("#%06X", 0xFFFFFF and themedColor(res))
         return """
             <!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
             <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1032,7 +1327,7 @@ class MainActivity : Activity() {
             val accountId = webViews.entries.firstOrNull { it.value == view }?.key
                 ?: return false
             val popup = WebView(this@MainActivity)
-            popup.setBackgroundColor(getColor(R.color.app_bg))
+            popup.setBackgroundColor(themedColor(R.color.app_bg))
             if (multiProfileSupported) {
                 WebViewCompat.setProfile(popup, profileName(accountId))
             }
@@ -1047,27 +1342,36 @@ class MainActivity : Activity() {
             }
             popup.settings.mixedContentMode =
                 android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+                WebSettingsCompat.setAlgorithmicDarkeningAllowed(
+                    popup.settings, false
+                )
+            }
             popup.settings.userAgentString = view.settings.userAgentString
             CookieManager.getInstance().setAcceptThirdPartyCookies(popup, true)
 
-            val dialog = AlertDialog.Builder(this@MainActivity)
+            val dialog = dialogBuilder()
                 .setView(popup)
                 .setNegativeButton("关闭", null)
                 .create()
             popup.webViewClient = AccountWebViewClient(accountId, isPopup = true)
             popup.webChromeClient = object : WebChromeClient() {
                 override fun onCloseWindow(window: WebView) {
+                    // Dismiss listener destroys the popup and reloads.
                     dialog.dismiss()
-                    window.destroy()
                 }
             }
             dialog.setOnDismissListener {
                 CookieManager.getInstance().flush()
+                // Destroy the popup WebView so it cannot keep running (or
+                // leak) after the sign-in flow closes.
+                popup.stopLoading()
+                popup.destroy()
                 view.reload()
             }
             dialog.show()
             dialog.window?.setBackgroundDrawable(
-                ColorDrawable(getColor(R.color.app_bg))
+                ColorDrawable(themedColor(R.color.app_bg))
             )
             dialog.window?.setLayout(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1096,6 +1400,7 @@ class MainActivity : Activity() {
             if (needed.isEmpty()) {
                 request.grant(request.resources)
             } else {
+                pendingPermissionRequest?.deny()
                 pendingPermissionRequest = request
                 requestPermissions(needed.toTypedArray(), REQUEST_MEDIA)
             }
@@ -1174,6 +1479,30 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Rotation changes the WebView width; system night-mode changes
+        // matter when Muse follows the system. Re-check both. (uiMode and
+        // orientation are in configChanges, so the activity is not
+        // recreated and WebViews/logins survive.)
+        if (panelOpen) {
+            val scrollY = settingsPanel.scrollY
+            openSettingsPanel()
+            settingsPanel.post { settingsPanel.scrollTo(0, scrollY) }
+        }
+        activeId?.let { accountId ->
+            mainHandler.postDelayed({
+                webViews[accountId]?.let { injectPageFix(it) }
+                if (ControlSettings.lastFrameThemeSource == "system" ||
+                    ControlSettings.lastFrameTheme == null
+                ) {
+                    applyFrameTheme(systemDark())
+                }
+                detectFrameTheme(accountId)
+            }, 300)
+        }
+    }
+
     override fun onPause() {
         super.onPause()
         CookieManager.getInstance().flush()
@@ -1181,6 +1510,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(avatarRefresh)
+        mainHandler.removeCallbacks(themeSync)
         for (webView in webViews.values) webView.destroy()
         webViews.clear()
         super.onDestroy()
@@ -1210,7 +1540,7 @@ class MainActivity : Activity() {
         if (!::settingsDot.isInitialized) return
         val on = ControlSettings.allowControl && PhoneAccessibilityService.isEnabled
         (settingsDot.background as? GradientDrawable)?.setColor(
-            getColor(if (on) R.color.status_on else R.color.status_off)
+            themedColor(if (on) R.color.status_on else R.color.status_off)
         )
     }
 
@@ -1218,7 +1548,7 @@ class MainActivity : Activity() {
         layoutParams = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         )
-        setBackgroundColor(getColor(R.color.app_bg))
+        setBackgroundColor(themedColor(R.color.app_bg))
         isVerticalScrollBarEnabled = false
     }
 
@@ -1229,7 +1559,7 @@ class MainActivity : Activity() {
             this.text = text
             textSize = size
             if (bold) typeface = Typeface.DEFAULT_BOLD
-            setTextColor(getColor(if (muted) R.color.muted_color else R.color.text_color))
+            setTextColor(themedColor(if (muted) R.color.muted_color else R.color.text_color))
             setPadding(0, dp(2), 0, dp(2))
         }
 
@@ -1275,7 +1605,7 @@ class MainActivity : Activity() {
             text = label
             textSize = 14f
             isAllCaps = false
-            setTextColor(getColor(if (danger) R.color.danger_color else R.color.text_color))
+            setTextColor(themedColor(if (danger) R.color.danger_color else R.color.text_color))
             background = roundedBg(R.color.button_bg, 9, R.color.border_color)
             setPadding(dp(14), dp(8), dp(14), dp(8))
             setOnClickListener { onClick() }
@@ -1411,8 +1741,8 @@ class MainActivity : Activity() {
             setText(ControlSettings.proxy)
             setSingleLine(true)
             textSize = 14f
-            setTextColor(getColor(R.color.text_color))
-            setHintTextColor(getColor(R.color.muted_color))
+            setTextColor(themedColor(R.color.text_color))
+            setHintTextColor(themedColor(R.color.muted_color))
             background = roundedBg(R.color.app_bg, 9, R.color.border_color)
             setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(
@@ -1527,8 +1857,12 @@ class MainActivity : Activity() {
         val url = webView.url ?: return
         if (!url.contains("muse.ai")) return
         webView.evaluateJavascript(AVATAR_SCRIPT) { result ->
+            // evaluateJavascript JSON-encodes the JS string result, so it
+            // arrives quoted/escaped: unwrap one level before parsing.
             val found = try {
-                JSONObject(result ?: "{}").optString("url")
+                val unwrapped = JSONArray("[" + (result ?: "\"\"") + "]")
+                    .optString(0, "{}")
+                JSONObject(unwrapped).optString("url")
             } catch (e: Exception) {
                 ""
             }
@@ -1601,6 +1935,94 @@ class MainActivity : Activity() {
         private const val KEY_ACTIVE = "active_id"
         private const val REQUEST_FILE = 1001
         private const val REQUEST_MEDIA = 1002
+
+        // Desktop palettes, same values as res/values(-night)/colors.xml.
+        // Kept in code because the frame follows the Muse page appearance,
+        // which can differ from the system night mode the resources use.
+        private val LIGHT_PALETTE = Palette(
+            appBg = Color.parseColor("#F3F4F6"),
+            railBg = Color.parseColor("#ECEEF1"),
+            cardBg = Color.parseColor("#FFFFFF"),
+            border = Color.parseColor("#D7DBE0"),
+            text = Color.parseColor("#2B2F36"),
+            muted = Color.parseColor("#6B7280"),
+            buttonBg = Color.parseColor("#FFFFFF"),
+            buttonHover = Color.parseColor("#EEF1F4"),
+            primary = Color.parseColor("#41627F"),
+            active = Color.parseColor("#5F84A3"),
+            danger = Color.parseColor("#B07070")
+        )
+        private val DARK_PALETTE = Palette(
+            appBg = Color.parseColor("#202124"),
+            railBg = Color.parseColor("#24262A"),
+            cardBg = Color.parseColor("#2B2D31"),
+            border = Color.parseColor("#3A3D42"),
+            text = Color.parseColor("#E8EAED"),
+            muted = Color.parseColor("#A8ADB5"),
+            buttonBg = Color.parseColor("#303338"),
+            buttonHover = Color.parseColor("#383B41"),
+            primary = Color.parseColor("#41627F"),
+            active = Color.parseColor("#7D9DB8"),
+            danger = Color.parseColor("#C08A8A")
+        )
+
+        // Muse appearance detection, ported from the desktop app:
+        // localStorage theme/appearance/color-mode keys first, then
+        // class/data markers, computed color-scheme, background luminance.
+        // Returns "theme|stored", e.g. "light|light" or "dark|system".
+        private val THEME_SCRIPT = """
+            (() => {
+              let stored = null;
+              try {
+                for (let i = 0; i < localStorage.length; i += 1) {
+                  const key = localStorage.key(i) || '';
+                  if (!/theme|appearance|color[-_ ]?mode/i.test(key)) continue;
+                  const value = String(localStorage.getItem(key) || '').toLowerCase();
+                  if (value.includes('system')) stored = 'system';
+                  else if (value.includes('dark')) stored = 'dark';
+                  else if (value.includes('light')) stored = 'light';
+                  if (stored) break;
+                }
+              } catch (e) {}
+              if (stored === 'dark' || stored === 'light') return stored + '|' + stored;
+              const root = document.documentElement;
+              const body = document.body;
+              const marker = [
+                root.className, (body && body.className) || '',
+                root.dataset.theme || '', root.dataset.mode || '',
+                root.dataset.appearance || '',
+                (body && body.dataset.theme) || '',
+                (body && body.dataset.mode) || '',
+                (body && body.dataset.appearance) || ''
+              ].join(' ').toLowerCase();
+              if (/(^|\s)(dark|theme-dark|dark-mode)(\s|$)/.test(marker)) {
+                return 'dark|' + (stored || '');
+              }
+              if (/(^|\s)(light|theme-light|light-mode)(\s|$)/.test(marker)) {
+                return 'light|' + (stored || '');
+              }
+              const scheme = getComputedStyle(root).colorScheme || '';
+              if (scheme.includes('dark') && !scheme.includes('light')) {
+                return 'dark|' + (stored || '');
+              }
+              if (scheme.includes('light') && !scheme.includes('dark')) {
+                return 'light|' + (stored || '');
+              }
+              const parse = (value) => {
+                const match = String(value || '')
+                  .match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+                if (!match || Number(match[4] == null ? 1 : match[4]) === 0) return null;
+                const r = Number(match[1]), g = Number(match[2]), b = Number(match[3]);
+                return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+              };
+              let luminance = parse(getComputedStyle(body || root).backgroundColor);
+              if (luminance === null) {
+                luminance = parse(getComputedStyle(root).backgroundColor);
+              }
+              if (luminance === null) return '|' + (stored || '');
+              return (luminance < 0.45 ? 'dark' : 'light') + '|' + (stored || '');
+            })()
+        """.trimIndent()
 
         // Simplified port of the desktop avatar detector (v4 evidence rules).
         private val AVATAR_SCRIPT = """
@@ -1737,7 +2159,11 @@ private class CappedScrollView(
     private val reservedPx: Int
 ) : ScrollView(context) {
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val available = MeasureSpec.getSize(heightMeasureSpec) - reservedPx
+        val height = MeasureSpec.getSize(heightMeasureSpec)
+        // On short landscape screens reserving the full button column
+        // would leave the account list almost no height; cap the reserve.
+        val reserve = minOf(reservedPx, (height * 0.45f).toInt())
+        val available = height - reserve
         val capped = if (available > 0) {
             MeasureSpec.makeMeasureSpec(available, MeasureSpec.AT_MOST)
         } else heightMeasureSpec

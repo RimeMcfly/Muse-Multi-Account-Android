@@ -15,6 +15,8 @@ object ControlSettings {
     private const val KEY_PROXY = "local_proxy"
     private const val KEY_PROXY_MANUAL = "proxy_manual"
     private const val KEY_AUTO_PROXY_TRIED = "auto_proxy_tried"
+    private const val KEY_LAST_FRAME_THEME = "last_frame_theme"
+    private const val KEY_LAST_FRAME_THEME_SOURCE = "last_frame_theme_source"
 
     @Volatile var allowControl: Boolean = false
         private set
@@ -36,6 +38,16 @@ object ControlSettings {
     /** True once automatic local-proxy detection has run. */
     @Volatile var autoProxyTried: Boolean = false
         private set
+    /**
+     * Last Muse page appearance detected for the active account:
+     * "dark" / "light", plus its source ("dark" / "light" for an explicit
+     * Muse choice, "system" when Muse follows the system). Restored at
+     * startup so the frame does not flash the wrong colour.
+     */
+    @Volatile var lastFrameTheme: String? = null
+        private set
+    @Volatile var lastFrameThemeSource: String? = null
+        private set
 
     private lateinit var prefs: SharedPreferences
 
@@ -47,6 +59,8 @@ object ControlSettings {
         proxy = prefs.getString(KEY_PROXY, "") ?: ""
         proxyManual = prefs.getBoolean(KEY_PROXY_MANUAL, false)
         autoProxyTried = prefs.getBoolean(KEY_AUTO_PROXY_TRIED, false)
+        lastFrameTheme = prefs.getString(KEY_LAST_FRAME_THEME, null)
+        lastFrameThemeSource = prefs.getString(KEY_LAST_FRAME_THEME_SOURCE, null)
         token = prefs.getString(KEY_TOKEN, null) ?: newToken().also {
             prefs.edit().putString(KEY_TOKEN, it).apply()
         }
@@ -83,6 +97,15 @@ object ControlSettings {
     fun setAutoProxyTried() {
         autoProxyTried = true
         prefs.edit().putBoolean(KEY_AUTO_PROXY_TRIED, true).apply()
+    }
+
+    fun setLastFrameTheme(theme: String, source: String) {
+        lastFrameTheme = theme
+        lastFrameThemeSource = source
+        prefs.edit()
+            .putString(KEY_LAST_FRAME_THEME, theme)
+            .putString(KEY_LAST_FRAME_THEME_SOURCE, source)
+            .apply()
     }
 
     fun rotateToken(): String {

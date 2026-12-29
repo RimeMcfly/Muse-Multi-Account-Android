@@ -38,6 +38,7 @@ object McpServer {
     @Volatile var confirmHandler: ((String) -> Boolean)? = null
 
     private var serverSocket: ServerSocket? = null
+    @Volatile private var starting: Boolean = false
     private lateinit var appContext: Context
 
     private val READ_TOOLS = setOf("get_status", "list_windows", "get_ui_tree", "capture_screen", "wait")
@@ -49,7 +50,10 @@ object McpServer {
 
     fun start(context: Context) {
         appContext = context.applicationContext
-        if (running) return
+        synchronized(this) {
+            if (running || starting) return
+            starting = true
+        }
         thread(name = "mcp-server", isDaemon = true) {
             try {
                 val socket = ServerSocket(PORT)
@@ -63,6 +67,8 @@ object McpServer {
             } catch (e: Exception) {
                 running = false
                 lastError = e.message
+            } finally {
+                starting = false
             }
         }
     }

@@ -41,8 +41,15 @@ one phone. It is the Android counterpart of
   "Phone control" below.
   手机控制，和桌面版一样：每个账号的 Muse 都能通过同一条通道和同一份
   令牌看屏幕、点按、滑动、输入。见下面「手机控制」。
-- Calm low-saturation gray-blue UI, dark mode follows the system.
-  低饱和灰蓝界面，深色模式跟随系统。
+- Calm low-saturation gray-blue UI. The frame (rail, buttons, panels,
+  status bar) follows the current account's Muse appearance — light or
+  dark as set in Muse, or the system when Muse is set to follow it.
+  The page lays out at desktop width so Muse's own Settings dialog shows
+  in full instead of being cut off at the bottom.
+  低饱和灰蓝界面。边框（左侧栏、按钮、面板、状态栏）跟随当前账号 Muse
+  的外观——在 Muse 里设浅色就是浅色、设深色就是深色，Muse 设为跟随
+  系统时边框也跟随系统。网页按桌面宽度排版，Muse 网页里的设置弹窗
+  完整显示，不会被屏幕底部截断。
 
 ## Install / 安装
 
