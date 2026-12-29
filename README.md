@@ -184,10 +184,12 @@ through it. Clearing it restores the system default and stops auto-fill.
   进程运行，使用时保持软件打开；如果手机杀后台很厉害，把本软件加入电池
   优化白名单。
 - This is a WebView wrapper around muse.ai, not the official Muse app. It
-  uses a desktop Chrome user agent, so the page looks like the desktop web
-  version.
-  这是 muse.ai 的 WebView 套壳，不是 Muse 官方应用；它用桌面版 Chrome
-  的标识打开页面，所以页面和电脑端网页版一致。
+  keeps the native mobile page (device user agent, no injected viewport or
+  dialog CSS, no periodic page polling) so it stays light and smooth;
+  background accounts stay online without being drawn.
+  这是 muse.ai 的 WebView 套壳，不是 Muse 官方应用；它保持原生移动页面
+  （设备自己的标识、不注入视口/弹窗样式、不定时扫描页面），轻快流畅；
+  后台账号保持在线但不绘制。
 - The release APK is signed with the fixed keystore committed in this repo
   (`app/release.keystore`, password in `app/build.gradle.kts`) so updates
   install over old versions. That is a personal-project trade-off: anyone
@@ -204,10 +206,10 @@ gradle :app:assembleRelease
 ```
 
 Requires JDK 17 and Android SDK 34. GitHub Actions builds the APK on every
-push to `main` and, on manual runs, overwrites the v1.0.0 release asset.
+push to `main` and overwrites the v1.0.0 release asset.
 
 需要 JDK 17 和 Android SDK 34。GitHub Actions 在每次 push 到 `main` 时构建
-APK，手动触发时覆盖发布 v1.0.0。
+APK 并覆盖发布 v1.0.0。
 
 ## License
 
