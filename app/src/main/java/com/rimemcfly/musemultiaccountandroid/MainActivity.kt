@@ -19,6 +19,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.net.Uri
@@ -45,6 +46,7 @@ import android.widget.ImageView
 import android.widget.Switch
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -86,7 +88,11 @@ class MainActivity : Activity() {
 
     private lateinit var railList: LinearLayout
     private lateinit var container: FrameLayout
+    private lateinit var loadingOverlay: FrameLayout
     private lateinit var settingsPanel: ScrollView
+    /** Per-account main-frame loading state, drives the loading overlay. */
+    private val accountLoading = mutableMapOf<String, Boolean>()
+    private var overlayTimeout: Runnable? = null
     private lateinit var settingsDot: View
     private var panelOpen = false
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -259,6 +265,43 @@ class MainActivity : Activity() {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
             )
+            setBackgroundColor(getColor(R.color.app_bg))
+        }
+        // Loading cover over the web area: app_bg + spinner, so the page
+        // area never flashes white before the first frame. Sits below the
+        // settings panel, above the WebViews.
+        loadingOverlay = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(getColor(R.color.app_bg))
+            isClickable = true
+            isFocusable = true
+            val center = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER
+                )
+            }
+            center.addView(ProgressBar(this@MainActivity).apply {
+                isIndeterminate = true
+                indeterminateTintList =
+                    ColorStateList.valueOf(getColor(R.color.active_color))
+                layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+            })
+            center.addView(TextView(this@MainActivity).apply {
+                text = "正在加载…"
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setTextColor(getColor(R.color.muted_color))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(12) }
+            })
+            addView(center)
         }
         settingsPanel = buildSettingsPanel()
         settingsPanel.visibility = View.GONE
@@ -266,7 +309,9 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.MATCH_PARENT, 1f
             )
+            setBackgroundColor(getColor(R.color.app_bg))
             addView(container)
+            addView(loadingOverlay)
             addView(settingsPanel)
         }
 
@@ -384,15 +429,44 @@ class MainActivity : Activity() {
             if (webView?.canGoForward() == true) 1f else 0.35f
     }
 
+    /** Show the loading cover if the active account is still loading. */
+    private fun refreshLoadingOverlay() {
+        if (!::loadingOverlay.isInitialized) return
+        val loading = activeId?.let { accountLoading[it] } == true
+        if (loading) {
+            if (loadingOverlay.visibility != View.VISIBLE) {
+                loadingOverlay.visibility = View.VISIBLE
+            }
+            // Never let the cover get stuck: hide after 15s regardless.
+            overlayTimeout?.let { mainHandler.removeCallbacks(it) }
+            val timeout = Runnable {
+                activeId?.let { accountLoading[it] = false }
+                loadingOverlay.visibility = View.GONE
+            }
+            overlayTimeout = timeout
+            mainHandler.postDelayed(timeout, 15_000)
+        } else {
+            overlayTimeout?.let { mainHandler.removeCallbacks(it) }
+            overlayTimeout = null
+            loadingOverlay.visibility = View.GONE
+        }
+    }
+
+    private fun setAccountLoading(accountId: String, loading: Boolean) {
+        accountLoading[accountId] = loading
+        if (accountId == activeId) refreshLoadingOverlay()
+    }
+
     private fun reloadActive() {
         val id = activeId ?: return
         val webView = webViews[id] ?: run { switchTo(id); return }
         val client = webView.webViewClient as? AccountWebViewClient
+        client?.resetErrorState()
+        setAccountLoading(id, true)
         val url = webView.url
         if (client?.showingError == true || url.isNullOrEmpty() ||
             url.startsWith("about:") || url.startsWith("data:")
         ) {
-            client?.resetErrorState()
             webView.loadUrl(HOME_URL)
         } else {
             webView.reload()
@@ -450,6 +524,7 @@ class MainActivity : Activity() {
         }
         saveAccounts()
         refreshRail()
+        refreshLoadingOverlay()
     }
 
     private fun activeWebView(): WebView? = activeId?.let { webViews[it] }
@@ -521,6 +596,7 @@ class MainActivity : Activity() {
 
     private fun deleteAccount(account: Account) {
         accounts.remove(account)
+        accountLoading.remove(account.id)
         webViews.remove(account.id)?.let { webView ->
             container.removeView(webView)
             webView.destroy()
@@ -554,6 +630,10 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         )
+        // Dark (or light, per system) before the first page frame, never
+        // the WebView default white.
+        webView.setBackgroundColor(getColor(R.color.app_bg))
+        accountLoading[accountId] = true
         with(webView.settings) {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -646,11 +726,18 @@ class MainActivity : Activity() {
         private var pageLoadFailed = false
         /** Invalidates pending retry/detect callbacks after a manual reload. */
         private var generation = 0
+        /**
+         * While the reconnect/error flow is showing its own in-app page,
+         * keep the loading cover off so that page stays visible during
+         * retries. Cleared on manual reload / proxy-detect success.
+         */
+        private var suppressOverlay = false
 
         fun resetErrorState() {
             retryCount = 0
             showingError = false
             pageLoadFailed = false
+            suppressOverlay = false
             generation++
         }
 
@@ -676,6 +763,7 @@ class MainActivity : Activity() {
             // in-app reconnecting/error pages must not.
             if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
                 pageLoadFailed = false
+                if (!isPopup && !suppressOverlay) setAccountLoading(accountId, true)
             }
         }
 
@@ -688,6 +776,8 @@ class MainActivity : Activity() {
             val failedUrl = request.url.toString()
             if (failedUrl.startsWith("data:") || failedUrl.startsWith("about:")) return
             pageLoadFailed = true
+            suppressOverlay = true
+            if (!isPopup) setAccountLoading(accountId, false)
             if (showingError) return
             // Cover the raw ERR_ page right away with our own page.
             showInAppPage(view, reconnectingPageHtml())
@@ -729,6 +819,7 @@ class MainActivity : Activity() {
 
         private fun showInAppPage(view: WebView, html: String) {
             showingError = true
+            if (!isPopup) setAccountLoading(accountId, false)
             view.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
         }
 
@@ -743,7 +834,10 @@ class MainActivity : Activity() {
                 (url.startsWith("http://") || url.startsWith("https://"))
             ) {
                 retryCount = 0
+                suppressOverlay = false
+                if (!isPopup) setAccountLoading(accountId, false)
             }
+            if (showingError && !isPopup) setAccountLoading(accountId, false)
             if (!isPopup && !pageLoadFailed && url?.contains("muse.ai") == true) {
                 mainHandler.postDelayed({ captureAvatar(accountId) }, 1500)
             }
@@ -938,6 +1032,7 @@ class MainActivity : Activity() {
             val accountId = webViews.entries.firstOrNull { it.value == view }?.key
                 ?: return false
             val popup = WebView(this@MainActivity)
+            popup.setBackgroundColor(getColor(R.color.app_bg))
             if (multiProfileSupported) {
                 WebViewCompat.setProfile(popup, profileName(accountId))
             }
@@ -971,6 +1066,9 @@ class MainActivity : Activity() {
                 view.reload()
             }
             dialog.show()
+            dialog.window?.setBackgroundDrawable(
+                ColorDrawable(getColor(R.color.app_bg))
+            )
             dialog.window?.setLayout(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 (resources.displayMetrics.heightPixels * 0.9).toInt()
