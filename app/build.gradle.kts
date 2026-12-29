@@ -13,7 +13,7 @@ android {
         targetSdk = 34
         // Bump on every published build so Android treats it as an
         // update and installs over the old version, keeping sign-ins.
-        versionCode = 6
+        versionCode = 7
         versionName = "1.0.0"
     }
 
