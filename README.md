@@ -13,10 +13,13 @@ one phone. It is the Android counterpart of
 - Account avatars in a vertical rail on the left; tap one to switch accounts.
   左侧竖排账号头像，点哪个切换到哪个账号。
 - Each account is its own WebView signed in to muse.ai and stays signed in.
-  Accounts are isolated with AndroidX WebKit multi-profile, so cookies and
-  storage never mix between accounts.
-  每个账号是独立的 WebView，登录 muse.ai 后保持登录。账号之间用 AndroidX
-  WebKit 多 Profile 隔离，Cookie 和存储互不干扰。
+  Accounts are isolated with AndroidX WebKit multi-profile where the
+  device's WebView supports it; otherwise each account gets its own saved
+  cookie jar and switching accounts swaps the login state. Either way,
+  cookies and storage never mix between accounts.
+  每个账号是独立的 WebView，登录 muse.ai 后保持登录。设备 WebView 支持时
+  用 AndroidX WebKit 多 Profile 隔离；不支持时每个账号有自己保存的
+  Cookie 罐，切换账号时换登录状态。两种方式下 Cookie 和存储都互不干扰。
 - Add accounts with the `+` button and give each a name; long-press an account
   to rename or delete it (at least one account is always kept).
   点 `+` 添加账号并起名；长按账号可改名或删除（至少保留一个）。
@@ -45,24 +48,35 @@ one phone. It is the Android counterpart of
   status bar) follows the current account's Muse appearance — light or
   dark as set in Muse, or the system when Muse is set to follow it.
   The page lays out at desktop width so Muse's own Settings dialog shows
-  in full instead of being cut off at the bottom.
+  in full, at one fixed size, instead of being cut off or resizing
+  between sections.
   低饱和灰蓝界面。边框（左侧栏、按钮、面板、状态栏）跟随当前账号 Muse
   的外观——在 Muse 里设浅色就是浅色、设深色就是深色，Muse 设为跟随
   系统时边框也跟随系统。网页按桌面宽度排版，Muse 网页里的设置弹窗
-  完整显示，不会被屏幕底部截断。
+  完整显示、大小固定，不会被屏幕底部截断，切不同设置页也不跳大小。
 
 ## Install / 安装
 
 Download `Muse-Multi-Account-Android-1.0.0.apk` from the
 [v1.0.0 release](https://github.com/RimeMcfly/Muse-Multi-Account-Android/releases/tag/v1.0.0)
-and install it directly. The APK is signed with a debug key so it installs
-without any keystore setup; Android may ask you to allow installing from your
+and install it directly; Android may ask you to allow installing from your
 browser or file manager. Requires Android 8.0 (API 26) or newer.
 
+Every build is signed with the same fixed keystore (committed in the repo),
+so a newer APK installs **over** the old one as an update — sign-ins and
+settings are kept, no uninstall needed. One exception: builds from before
+the fixed keystore used a different signature, so the first install of a
+fixed-keystore build still needs one uninstall + reinstall (sign in again
+once); after that, updates keep everything.
+
 从 [v1.0.0 发布页](https://github.com/RimeMcfly/Muse-Multi-Account-Android/releases/tag/v1.0.0)
-下载 `Muse-Multi-Account-Android-1.0.0.apk` 直接安装。APK 用 debug 签名，
-不用准备密钥即可安装；系统可能会要求允许从浏览器或文件管理器安装。需要
-Android 8.0（API 26）或更高版本。
+下载 `Muse-Multi-Account-Android-1.0.0.apk` 直接安装；系统可能会要求允许
+从浏览器或文件管理器安装。需要 Android 8.0（API 26）或更高版本。
+
+每个版本都用同一把固定密钥签名（密钥文件就在仓库里），新版 APK 直接
+覆盖安装旧版即可更新，登录状态和设置都会保留，不用卸载。只有一个例外：
+固定签名之前的旧版签名不同，第一次装固定签名版时仍需卸载重装一次
+（重新登录一次），之后每次更新都保留登录。
 
 ## Usage / 用法
 
@@ -148,17 +162,16 @@ through it. Clearing it restores the system default and stops auto-fill.
 
 ## Known limitations / 已知限制
 
-- Account isolation needs a WebView with multi-profile support (AndroidX
-  WebKit `MULTI_PROFILE`, available in recent Android System WebView /
-  Chrome versions). On a device whose WebView does not support it, the app
-  falls back to a single shared profile: accounts then share one Muse login,
-  and signing in to one account signs the others into the same account.
-  Updating Android System WebView usually fixes this.
-  账号隔离需要支持多 Profile 的 WebView（AndroidX WebKit 的
-  `MULTI_PROFILE`，较新的 Android System WebView / Chrome 都支持）。如果
-  设备的 WebView 不支持，应用会降级为单 Profile：所有账号共用一个 Muse
-  登录，登一个账号其他账号也会变成同一个。更新 Android System WebView
-  一般能解决。
+- On a device whose WebView lacks multi-profile support (AndroidX WebKit
+  `MULTI_PROFILE`), accounts are isolated with per-account cookie jars
+  instead: switching accounts saves the current login cookies, clears
+  cookies and web storage, restores the target account's cookies and
+  reloads. It works on any device; the only cost is a page reload on
+  every switch. Settings shows which isolation mode is in use.
+  设备的 WebView 不支持多 Profile（AndroidX WebKit 的 `MULTI_PROFILE`）时，
+  改用每账号独立 Cookie 罐隔离：切换账号时保存当前登录 Cookie、清空
+  Cookie 和网页存储、恢复目标账号的 Cookie 并重新加载。任何设备都能用，
+  代价是每次切换要重新加载页面。设置里会显示当前用的隔离方式。
 - Phone control needs the accessibility service, and screenshots need
   Android 11 or newer. The service runs while the app process is alive, so
   keep the app open (and exempt it from battery optimization if your phone
@@ -171,9 +184,14 @@ through it. Clearing it restores the system default and stops auto-fill.
   version.
   这是 muse.ai 的 WebView 套壳，不是 Muse 官方应用；它用桌面版 Chrome
   的标识打开页面，所以页面和电脑端网页版一致。
-- The release APK is debug-signed for easy personal installation. If you fork
-  this for wider distribution, sign it with your own release key.
-  发布 APK 用 debug 签名，方便个人直接安装。如需分发，请换自己的正式签名。
+- The release APK is signed with the fixed keystore committed in this repo
+  (`app/release.keystore`, password in `app/build.gradle.kts`) so updates
+  install over old versions. That is a personal-project trade-off: anyone
+  can build a same-signed APK. If you fork this for wider distribution,
+  sign it with your own private release key.
+  发布 APK 用仓库里提交的固定密钥签名（`app/release.keystore`，密码写在
+  `app/build.gradle.kts` 里），这样新版能覆盖更新。这是个人项目的取舍：
+  任何人都能打出同签名的 APK。如需分发，请换自己的私有正式签名。
 
 ## Build / 构建
 

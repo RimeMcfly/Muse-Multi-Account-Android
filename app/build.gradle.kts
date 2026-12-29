@@ -11,16 +11,31 @@ android {
         applicationId = "com.rimemcfly.musemultiaccountandroid"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
+        // Bump on every published build so Android treats it as an
+        // update and installs over the old version, keeping sign-ins.
+        versionCode = 4
         versionName = "1.0.0"
+    }
+
+    signingConfigs {
+        create("release") {
+            // Fixed keystore committed with the project, so every build
+            // (GitHub CI and local) has the same signature and installs
+            // as an update over the previous version, keeping sign-ins
+            // and settings. This is a personal project: the password is
+            // in plain sight here on purpose, so anyone can rebuild the
+            // same-signed APK. Do not reuse this key for anything else.
+            storeFile = file("release.keystore")
+            storePassword = "muse-multi-account"
+            keyAlias = "muse"
+            keyPassword = "muse-multi-account"
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Personal project: sign with the debug key so the APK from
-            // GitHub Releases installs directly without a keystore.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 

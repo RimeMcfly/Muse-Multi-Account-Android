@@ -3,7 +3,7 @@ package com.rimemcfly.musemultiaccountandroid
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.AlertDialog
+import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
@@ -31,6 +31,9 @@ import android.provider.Settings
 import android.util.Base64
 import android.os.Message
 import android.view.Gravity
+import android.view.Window
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -40,6 +43,7 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
+import android.webkit.WebStorage
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
@@ -76,8 +80,10 @@ import kotlin.concurrent.thread
  * muse.ai. Accounts are isolated with AndroidX WebKit multi-profile
  * (WebViewCompat.setProfile) when the device's WebView supports it, so each
  * account keeps its own cookies/storage and stays signed in. On WebViews
- * without multi-profile support all accounts share one profile and only one
- * Muse login can be kept at a time (see README).
+ * without multi-profile support a cookie-jar fallback isolates accounts
+ * instead: switching saves the current account's cookies, clears the jar
+ * and web storage, restores the target account's cookies and reloads home
+ * (see README).
  */
 class MainActivity : Activity() {
 
@@ -97,12 +103,26 @@ class MainActivity : Activity() {
     private lateinit var settingsDot: View
     private var panelOpen = false
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val avatarRefresh = object : Runnable {
+    /**
+     * One slow timer for everything page-derived (frame appearance +
+     * avatar), merged into a single JS evaluation. 15s is plenty: the
+     * frame follows an appearance change within a few seconds, and the
+     * page itself is never polled hard enough to cause jank. Page load
+     * and account switches sync immediately, outside this timer.
+     */
+    private val pageSync = object : Runnable {
         override fun run() {
-            activeId?.let { captureAvatar(it) }
-            mainHandler.postDelayed(this, 30_000)
+            activeId?.let { syncPageState(it) }
+            mainHandler.postDelayed(this, 15_000)
         }
     }
+    /** accountId -> hash of the last avatar source already stored. */
+    private val lastAvatarSourceHash = mutableMapOf<String, Int>()
+    /** accountId -> (avatar data hash, decoded bitmap) for the rail. */
+    private val avatarBitmapCache = mutableMapOf<String, Pair<Int, Bitmap>>()
+    private var statusTextView: TextView? = null
+    private var allowControlSwitch: Switch? = null
+    private var lastAccessEnabled: Boolean? = null
     private lateinit var backButton: View
     private lateinit var forwardButton: View
 
@@ -119,16 +139,7 @@ class MainActivity : Activity() {
     private var palette: Palette = LIGHT_PALETTE
     /** accountId -> (isDark, source) last detected, for instant switching. */
     private val accountThemes = mutableMapOf<String, Pair<Boolean, String>>()
-    private var themeSyncInFlight = false
-    private val themeSync = object : Runnable {
-        override fun run() {
-            activeId?.let { accountId ->
-                webViews[accountId]?.let { injectPageFix(it) }
-                detectFrameTheme(accountId)
-            }
-            mainHandler.postDelayed(this, 2_000)
-        }
-    }
+    private var pageSyncInFlight = false
 
     @Volatile private var proxyDetecting = false
     private val proxyDetectCallbacks = mutableListOf<(String?) -> Unit>()
@@ -138,6 +149,18 @@ class MainActivity : Activity() {
 
     private val multiProfileSupported: Boolean
         get() = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+
+    /**
+     * Cookie-jar fallback only: which account's cookies are currently in
+     * the shared CookieManager. Null at process start (jar contents are
+     * unknown leftovers, never saved into any account) and while a swap
+     * is in flight.
+     */
+    private var cookieJarOwnerId: String? = null
+    /** Account a cookie swap is currently heading to, if any. */
+    private var cookieSwapTargetId: String? = null
+    /** Last jar string written per account, to skip unchanged writes. */
+    private val lastSavedJar = mutableMapOf<String, String>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -155,30 +178,186 @@ class MainActivity : Activity() {
         val startId = activeId?.takeIf { id -> accounts.any { it.id == id } }
             ?: accounts.first().id
         switchTo(startId)
-        mainHandler.postDelayed(avatarRefresh, 30_000)
-        mainHandler.postDelayed(themeSync, 2_000)
+        mainHandler.postDelayed(pageSync, 15_000)
     }
 
-    /** AlertDialog in the frame's current (Muse) appearance. */
-    private fun dialogBuilder(): AlertDialog.Builder = AlertDialog.Builder(
-        this,
-        if (frameDark) android.R.style.Theme_Material_Dialog_NoActionBar
-        else android.R.style.Theme_Material_Light_Dialog_NoActionBar
-    )
+    /**
+     * Every dialog in the app uses this one custom card, in the desktop
+     * colours of the frame's current (Muse) appearance — no system-default
+     * default dialog anywhere. Title, optional message / input / item list,
+     * and a cancel + primary (or danger) button row like the settings
+     * panel buttons.
+     */
+    private fun showAppDialog(
+        title: String,
+        message: String? = null,
+        input: EditText? = null,
+        items: Array<String>? = null,
+        positiveText: String? = null,
+        negativeText: String? = "取消",
+        dangerPositive: Boolean = false,
+        onPositive: (() -> Unit)? = null,
+        onNegative: (() -> Unit)? = null,
+        onItem: ((Int) -> Unit)? = null,
+        onCancel: (() -> Unit)? = null
+    ): Dialog {
+        val dialog = Dialog(this, android.R.style.Theme_Translucent_NoTitleBar)
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(20), dp(22), dp(16))
+            background = roundedBg(R.color.card_bg, 16, R.color.border_color)
+        }
+        card.addView(panelText(title, 17f, bold = true))
+        if (message != null) {
+            val body = panelText(message, 14f, muted = true).apply {
+                setLineSpacing(0f, 1.25f)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            }
+            card.addView(body)
+        }
+        if (input != null) {
+            input.apply {
+                setSingleLine(true)
+                textSize = 15f
+                imeOptions = EditorInfo.IME_ACTION_DONE
+                setTextColor(themedColor(R.color.text_color))
+                setHintTextColor(themedColor(R.color.muted_color))
+                background = roundedBg(R.color.app_bg, 9, R.color.border_color)
+                setPadding(dp(12), dp(11), dp(12), dp(11))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(14) }
+            }
+            card.addView(input)
+        }
+        if (items != null) {
+            items.forEachIndexed { index, label ->
+                val row = TextView(this).apply {
+                    text = label
+                    textSize = 15f
+                    setTextColor(
+                        themedColor(
+                            if (label.contains("删除")) R.color.danger_color
+                            else R.color.text_color
+                        )
+                    )
+                    setPadding(dp(14), dp(13), dp(14), dp(13))
+                    background = RippleDrawable(
+                        ColorStateList.valueOf(themedColor(R.color.border_color)),
+                        roundedBg(R.color.button_bg, 9, R.color.border_color),
+                        roundedBg(android.R.color.white, 9)
+                    )
+                    isClickable = true
+                    isFocusable = true
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(10) }
+                    setOnClickListener {
+                        dialog.dismiss()
+                        onItem?.invoke(index)
+                    }
+                }
+                card.addView(row)
+            }
+        }
+        if (positiveText != null || negativeText != null) {
+            val buttons = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(16) }
+            }
+            if (negativeText != null) {
+                buttons.addView(panelButton(negativeText) {
+                    dialog.dismiss()
+                    onNegative?.invoke()
+                })
+            }
+            if (positiveText != null) {
+                val positive = if (dangerPositive) {
+                    panelButton(positiveText, danger = true) {
+                        dialog.dismiss()
+                        onPositive?.invoke()
+                    }
+                } else {
+                    Button(this).apply {
+                        text = positiveText
+                        textSize = 14f
+                        isAllCaps = false
+                        setTextColor(Color.WHITE)
+                        background = RippleDrawable(
+                            ColorStateList.valueOf(themedColor(R.color.border_color)),
+                            roundedBg(R.color.primary_color, 9),
+                            roundedBg(android.R.color.white, 9)
+                        )
+                        setPadding(dp(18), dp(8), dp(18), dp(8))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { setMargins(0, dp(4), 0, dp(4)) }
+                        setOnClickListener {
+                            dialog.dismiss()
+                            onPositive?.invoke()
+                        }
+                    }
+                }
+                buttons.addView(positive)
+            }
+            card.addView(buttons)
+        }
+        dialog.setContentView(card)
+        dialog.setOnCancelListener { onCancel?.invoke() }
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setDimAmount(0.55f)
+            addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            setLayout(
+                minOf(dp(420), (resources.displayMetrics.widthPixels * 0.92).toInt()),
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setGravity(Gravity.CENTER)
+            if (input != null) {
+                setSoftInputMode(
+                    WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
+                )
+            }
+        }
+        input?.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                dialog.dismiss()
+                onPositive?.invoke()
+                true
+            } else {
+                false
+            }
+        }
+        dialog.show()
+        input?.requestFocus()
+        return dialog
+    }
 
     /** Per-action confirmation dialog, called from the MCP server thread. */
     private fun confirmControlAction(action: String): Boolean {
         val latch = java.util.concurrent.CountDownLatch(1)
         var allowed = false
-        var dialog: AlertDialog? = null
+        var dialog: Dialog? = null
         mainHandler.post {
-            dialog = dialogBuilder()
-                .setTitle("Muse 想操控手机")
-                .setMessage("$action\n\n每个账号的 Muse 共用同一条通道。允许吗？")
-                .setPositiveButton("允许") { _, _ -> allowed = true; latch.countDown() }
-                .setNegativeButton("拒绝") { _, _ -> latch.countDown() }
-                .setOnCancelListener { latch.countDown() }
-                .show()
+            dialog = showAppDialog(
+                title = "Muse 想操控手机",
+                message = "$action\n\n每个账号的 Muse 共用同一条通道。允许吗？",
+                positiveText = "允许",
+                negativeText = "拒绝",
+                onPositive = { allowed = true; latch.countDown() },
+                onNegative = { latch.countDown() },
+                onCancel = { latch.countDown() }
+            )
         }
         val answered = latch.await(30, java.util.concurrent.TimeUnit.SECONDS)
         if (!answered) {
@@ -295,57 +474,86 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Detect the active account's Muse appearance (same logic as the
-     * desktop app) and sync the frame to it. An explicit Muse light/dark
-     * choice wins over the system; "system" in Muse means follow Android.
+     * Sync everything derived from the active account's page in ONE JS
+     * evaluation: Muse appearance (frame follows it, same logic as the
+     * desktop app) and the user avatar. Called on page load, account
+     * switch, rotation, and by the slow 15s timer — never in a tight loop.
+     * An explicit Muse light/dark choice wins over the system; "system"
+     * in Muse means follow Android.
      */
-    private fun detectFrameTheme(accountId: String) {
-        if (themeSyncInFlight || accountId != activeId) return
+    private fun syncPageState(accountId: String) {
+        if (pageSyncInFlight || accountId != activeId) return
         val webView = webViews[accountId] ?: return
         val url = webView.url ?: return
         if (!url.contains("muse.ai")) return
-        themeSyncInFlight = true
-        webView.evaluateJavascript(THEME_SCRIPT) { result ->
-            themeSyncInFlight = false
+        pageSyncInFlight = true
+        webView.evaluateJavascript(PAGE_STATE_SCRIPT) { result ->
+            pageSyncInFlight = false
             if (accountId != activeId) return@evaluateJavascript
-            val parts = (result ?: "").trim().trim('"').split("|")
+            // evaluateJavascript JSON-encodes the JS string result, so it
+            // arrives quoted/escaped: unwrap one level before parsing.
+            val state = try {
+                val unwrapped = JSONArray("[" + (result ?: "\"\"") + "]")
+                    .optString(0, "{}")
+                JSONObject(unwrapped)
+            } catch (e: Exception) {
+                return@evaluateJavascript
+            }
+            // Appearance
+            val parts = state.optString("t").split("|")
             val theme = parts.getOrNull(0)?.takeIf { it == "dark" || it == "light" }
             val stored = parts.getOrNull(1)?.takeIf { it.isNotEmpty() }
-            val source: String
-            val dark: Boolean
-            if (stored == "system") {
-                source = "system"
-                dark = systemDark()
-            } else {
-                if (theme == null) return@evaluateJavascript
-                source = theme
-                dark = theme == "dark"
+            if (stored == "system" || theme != null) {
+                val source = if (stored == "system") "system" else theme!!
+                val dark = if (stored == "system") systemDark() else theme == "dark"
+                accountThemes[accountId] = dark to source
+                val themeName = theme ?: if (dark) "dark" else "light"
+                if (ControlSettings.lastFrameTheme != themeName ||
+                    ControlSettings.lastFrameThemeSource != source
+                ) {
+                    ControlSettings.setLastFrameTheme(themeName, source)
+                }
+                applyFrameTheme(dark)
             }
-            accountThemes[accountId] = dark to source
-            ControlSettings.setLastFrameTheme(
-                theme ?: if (dark) "dark" else "light", source
-            )
-            applyFrameTheme(dark)
+            // Avatar (skip re-decoding/downloading the same source)
+            val found = try {
+                JSONObject(state.optString("a", "{}")).optString("url")
+            } catch (e: Exception) {
+                ""
+            }
+            if (found.isNotEmpty()) {
+                val hash = found.hashCode()
+                if (lastAvatarSourceHash[accountId] != hash) {
+                    lastAvatarSourceHash[accountId] = hash
+                    if (found.startsWith("data:image")) {
+                        saveAvatarDataUrl(accountId, found)
+                    } else if (found.startsWith("https://")) {
+                        downloadAvatar(accountId, found)
+                    }
+                }
+            }
         }
     }
 
     /**
-     * Make muse.ai lay out as a desktop page and keep its dialogs (the
-     * in-page Settings sheet especially) fully on screen.
+     * Make muse.ai lay out as a desktop page and keep its big dialogs
+     * (the in-page Settings sheet above all) one fixed size, fully on
+     * screen. Deliberately simple and static: injected once when a page
+     * finishes loading (and once per rotation, when the width changes).
+     * No MutationObserver, no interval, no per-dialog measuring — the
+     * previous version watched the whole document and re-measured
+     * dialogs on every chat-streaming mutation, which made the whole
+     * app stutter, and its auto height made Settings jump in size
+     * between sections.
      *
-     * Viewport: force a desktop layout width, scaled to fit the WebView.
-     *  - WebView at least 1280dp wide: already desktop width, leave the
-     *    page at device-width / scale 1 (no shrinking).
-     *  - 600dp and up (landscape tablet/phone): width=1280 with
-     *    initial-scale = widthDp/1280, so the full desktop layout fits;
-     *    on the reported ~1200dp-wide screen that is scale ~0.94, text
-     *    stays readable.
-     *  - Under 600dp (portrait phone): width=1024 instead, so text does
-     *    not shrink to a quarter; the dialog CSS below still keeps
-     *    Settings complete and scrollable.
-     * A MutationObserver on <head> plus a 1s re-check re-applies the meta
-     * if the SPA rewrites it. The CSS caps dialog size to the viewport
-     * with internal scrolling, so no dialog is cut off at the bottom.
+     * Viewport: force a desktop layout width, scaled to fit.
+     *  - At least 1280dp wide: already desktop width, scale 1.
+     *  - 600dp and up: width=1280, initial-scale = widthDp/1280.
+     *  - Under 600dp: width=1024 so text does not shrink to a quarter.
+     * Dialogs: every [role="dialog"] / [aria-modal="true"] gets the
+     * same fixed box — min(1000px, 96vw) x 92vh, centred, scrolling
+     * inside — so switching Settings sections never resizes it.
+     * alertdialogs and native <dialog> only get capped to the screen.
      */
     private fun injectPageFix(webView: WebView) {
         val url = webView.url ?: return
@@ -370,42 +578,35 @@ class MainActivity : Activity() {
 
     private fun pageFixScript(viewport: String): String = """
         (() => {
-          const content = '$viewport';
-          const apply = () => {
-            let meta = document.querySelector('meta[name="viewport"]');
-            if (!meta) {
-              meta = document.createElement('meta');
-              meta.name = 'viewport';
-              (document.head || document.documentElement).appendChild(meta);
-            }
-            if (meta.getAttribute('content') !== content) {
-              meta.setAttribute('content', content);
-            }
-            if (!document.getElementById('muse-multiaccount-dialog-fix')) {
-              const style = document.createElement('style');
-              style.id = 'muse-multiaccount-dialog-fix';
-              style.textContent =
-                '[role="dialog"],[role="alertdialog"],[aria-modal="true"],dialog{' +
-                'max-width:96vw!important;max-height:92vh!important;' +
-                'overflow:auto!important;overscroll-behavior:contain!important;' +
-                'box-sizing:border-box!important;-webkit-overflow-scrolling:touch}';
-              (document.head || document.documentElement).appendChild(style);
-            }
-          };
-          apply();
-          if (!window.__museMultiAccountFix) {
-            window.__museMultiAccountFix = true;
-            const start = () => {
-              if (document.head) {
-                new MutationObserver(apply).observe(document.head, {
-                  childList: true, subtree: true, attributes: true,
-                  attributeFilter: ['content']
-                });
-              }
-            };
-            start();
-            setInterval(apply, 1000);
+          let meta = document.querySelector('meta[name="viewport"]');
+          if (!meta) {
+            meta = document.createElement('meta');
+            meta.name = 'viewport';
+            (document.head || document.documentElement).appendChild(meta);
           }
+          if (meta.getAttribute('content') !== '$viewport') {
+            meta.setAttribute('content', '$viewport');
+          }
+          const STYLE_ID = 'muse-multiaccount-dialog-fix';
+          let style = document.getElementById(STYLE_ID);
+          if (!style) {
+            style = document.createElement('style');
+            style.id = STYLE_ID;
+            (document.head || document.documentElement).appendChild(style);
+          }
+          style.textContent =
+            '[role="dialog"],[aria-modal="true"]{' +
+            'position:fixed!important;left:50%!important;top:50%!important;' +
+            'right:auto!important;bottom:auto!important;margin:0!important;' +
+            'transform:translate(-50%,-50%)!important;' +
+            'width:min(1000px,96vw)!important;height:92vh!important;' +
+            'max-width:96vw!important;max-height:92vh!important;' +
+            'overflow:auto!important;overscroll-behavior:contain!important;' +
+            'box-sizing:border-box!important}' +
+            '[role="alertdialog"],dialog{' +
+            'max-width:96vw!important;max-height:92vh!important;' +
+            'overflow:auto!important;overscroll-behavior:contain!important;' +
+            'box-sizing:border-box!important}';
         })()
     """.trimIndent()
 
@@ -755,10 +956,38 @@ class MainActivity : Activity() {
 
     private fun switchTo(id: String) {
         closeSettingsPanel()
+        val previousId = activeId
         activeId = id
-        val webView = webViews.getOrPut(id) { createWebView(id) }
+        // In cookie-jar fallback mode the target page must not load until
+        // its own cookies are in the jar, or it would show (and keep) the
+        // previous account's login. The swap below loads home when ready.
+        val needsCookieSwap = !multiProfileSupported && cookieJarOwnerId != id &&
+            cookieSwapTargetId != id
+        val webView = webViews.getOrPut(id) { createWebView(id, loadHome = !needsCookieSwap) }
+        if (needsCookieSwap) {
+            cookieSwapTargetId = id
+            setAccountLoading(id, true)
+            swapCookieJar(fromId = previousId, toId = id) {
+                cookieSwapTargetId = null
+                if (activeId == id) {
+                    setAccountLoading(id, true)
+                    webView.loadUrl(HOME_URL)
+                }
+            }
+        }
         for ((otherId, other) in webViews) {
-            other.visibility = if (otherId == id) View.VISIBLE else View.GONE
+            if (otherId == id) {
+                other.visibility = View.VISIBLE
+                other.onResume()
+            } else {
+                other.visibility = View.GONE
+                // Pause rendering/timers of background accounts so they
+                // do not compete with the visible page. Cookies and
+                // logins are untouched; that account's live updates may
+                // just arrive when it is shown again. (pauseTimers() is
+                // global to all WebViews, so it is deliberately not used.)
+                other.onPause()
+            }
         }
         if (webView.parent == null) {
             container.addView(
@@ -778,10 +1007,7 @@ class MainActivity : Activity() {
             applyFrameTheme(if (source == "system") systemDark() else dark)
         }
         mainHandler.postDelayed({
-            if (activeId == id) {
-                webViews[id]?.let { injectPageFix(it) }
-                detectFrameTheme(id)
-            }
+            if (activeId == id) syncPageState(id)
         }, 400)
     }
 
@@ -793,30 +1019,32 @@ class MainActivity : Activity() {
             setText("账号 ${accounts.size + 1}")
             setSelection(text.length)
         }
-        dialogBuilder()
-            .setTitle("添加账号")
-            .setView(input)
-            .setPositiveButton("添加") { _, _ ->
+        showAppDialog(
+            title = "添加账号",
+            input = input,
+            positiveText = "添加",
+            onPositive = {
                 val name = input.text.toString().trim()
                     .ifEmpty { "账号 ${accounts.size + 1}" }
                 val account = Account(UUID.randomUUID().toString(), name)
                 accounts.add(account)
                 switchTo(account.id)
             }
-            .setNegativeButton("取消", null)
-            .show()
+        )
     }
 
     private fun showAccountMenu(account: Account) {
-        dialogBuilder()
-            .setTitle(account.name)
-            .setItems(arrayOf("改名", "删除账号")) { _, which ->
+        showAppDialog(
+            title = account.name,
+            items = arrayOf("改名", "删除账号"),
+            negativeText = null,
+            onItem = { which ->
                 when (which) {
                     0 -> promptRename(account)
                     1 -> confirmDelete(account)
                 }
             }
-            .show()
+        )
     }
 
     private fun promptRename(account: Account) {
@@ -824,10 +1052,11 @@ class MainActivity : Activity() {
             setText(account.name)
             setSelection(text.length)
         }
-        dialogBuilder()
-            .setTitle("改名")
-            .setView(input)
-            .setPositiveButton("保存") { _, _ ->
+        showAppDialog(
+            title = "改名",
+            input = input,
+            positiveText = "保存",
+            onPositive = {
                 val name = input.text.toString().trim()
                 if (name.isNotEmpty()) {
                     account.name = name
@@ -835,8 +1064,7 @@ class MainActivity : Activity() {
                     refreshRail()
                 }
             }
-            .setNegativeButton("取消", null)
-            .show()
+        )
     }
 
     private fun confirmDelete(account: Account) {
@@ -844,18 +1072,21 @@ class MainActivity : Activity() {
             Toast.makeText(this, "至少保留一个账号", Toast.LENGTH_SHORT).show()
             return
         }
-        dialogBuilder()
-            .setTitle("删除账号")
-            .setMessage("删除「${account.name}」？该账号的登录状态会被清除。")
-            .setPositiveButton("删除") { _, _ -> deleteAccount(account) }
-            .setNegativeButton("取消", null)
-            .show()
+        showAppDialog(
+            title = "删除账号",
+            message = "删除「${account.name}」？该账号的登录状态会被清除。",
+            positiveText = "删除",
+            dangerPositive = true,
+            onPositive = { deleteAccount(account) }
+        )
     }
 
     private fun deleteAccount(account: Account) {
         accounts.remove(account)
         accountLoading.remove(account.id)
         accountThemes.remove(account.id)
+        lastAvatarSourceHash.remove(account.id)
+        avatarBitmapCache.remove(account.id)
         webViews.remove(account.id)?.let { webView ->
             container.removeView(webView)
             webView.destroy()
@@ -863,6 +1094,14 @@ class MainActivity : Activity() {
         if (multiProfileSupported) {
             // Removing the profile wipes that account's cookies and storage.
             ProfileStore.getInstance().deleteProfile(profileName(account.id))
+        } else {
+            // Cookie-jar fallback: drop the saved jar. If the deleted
+            // account was active, forget jar ownership so the switch to
+            // the next account does not save its cookies back.
+            lastSavedJar.remove(account.id)
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .remove(KEY_COOKIES_PREFIX + account.id).apply()
+            if (cookieJarOwnerId == account.id) cookieJarOwnerId = null
         }
         if (activeId == account.id) {
             switchTo(accounts.first().id)
@@ -872,12 +1111,71 @@ class MainActivity : Activity() {
         }
     }
 
+
+    // ------------------------------------------- cookie-jar fallback mode
+    //
+    // Devices whose WebView lacks MULTI_PROFILE share one CookieManager
+    // and one web storage across accounts, so switching used to keep the
+    // previous account signed in. Fallback: each account owns a saved
+    // cookie jar in SharedPreferences. A switch saves the outgoing
+    // account's cookies, clears all cookies + web storage, restores the
+    // target account's cookies, then reloads home — a brand-new account
+    // has no saved cookies and lands on the login page, as it should.
+
+    private fun saveCookieJar(accountId: String) {
+        if (multiProfileSupported) return
+        if (accounts.none { it.id == accountId }) return
+        val manager = CookieManager.getInstance()
+        val jar = JSONObject()
+        for (host in CookieJar.HOSTS) {
+            manager.getCookie("https://$host/")?.takeIf { it.isNotBlank() }
+                ?.let { jar.put(host, it) }
+        }
+        val encoded = jar.toString()
+        if (lastSavedJar[accountId] == encoded) return
+        lastSavedJar[accountId] = encoded
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putString(KEY_COOKIES_PREFIX + accountId, encoded).apply()
+    }
+
+    private fun restoreCookieJar(accountId: String) {
+        val raw = getSharedPreferences(PREFS, MODE_PRIVATE)
+            .getString(KEY_COOKIES_PREFIX + accountId, null) ?: return
+        val jar = try { JSONObject(raw) } catch (e: Exception) { return }
+        val manager = CookieManager.getInstance()
+        for (host in CookieJar.HOSTS) {
+            val cookies = jar.optString(host)
+            if (cookies.isBlank()) continue
+            for ((url, value) in CookieJar.restoreCalls(host, cookies)) {
+                manager.setCookie(url, value)
+            }
+        }
+        manager.flush()
+    }
+
+    private fun swapCookieJar(fromId: String?, toId: String, done: () -> Unit) {
+        // Only save when the jar really holds fromId's cookies; at process
+        // start the owner is unknown and leftovers must not overwrite a
+        // saved jar.
+        if (fromId != null && cookieJarOwnerId == fromId) saveCookieJar(fromId)
+        cookieJarOwnerId = null
+        // localStorage / sessionStorage / IndexedDB are shared too and can
+        // carry the previous account's state; login itself is cookie-based,
+        // so wipe web storage wholesale. (HTTP cache is left alone.)
+        WebStorage.getInstance().deleteAllData()
+        CookieManager.getInstance().removeAllCookies {
+            restoreCookieJar(toId)
+            cookieJarOwnerId = toId
+            done()
+        }
+    }
+
     private fun profileName(accountId: String): String = "account-$accountId"
 
     // -------------------------------------------------------------- WebView
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun createWebView(accountId: String): WebView {
+    private fun createWebView(accountId: String, loadHome: Boolean = true): WebView {
         val webView = WebView(this)
         if (multiProfileSupported) {
             // Must be set before the WebView is used so this account gets its
@@ -926,7 +1224,7 @@ class MainActivity : Activity() {
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
         webView.webViewClient = AccountWebViewClient(accountId)
         webView.webChromeClient = AccountChromeClient()
-        webView.loadUrl(HOME_URL)
+        if (loadHome) webView.loadUrl(HOME_URL)
         return webView
     }
 
@@ -1113,6 +1411,11 @@ class MainActivity : Activity() {
 
         override fun onPageFinished(view: WebView, url: String?) {
             CookieManager.getInstance().flush()
+            // Keep the active account's saved jar fresh (token rotation,
+            // fresh login) so a restart restores the latest login.
+            if (!isPopup && accountId == activeId && cookieJarOwnerId == accountId) {
+                saveCookieJar(accountId)
+            }
             updateNavButtons()
             if (!pageLoadFailed && !showingError && url != null &&
                 (url.startsWith("http://") || url.startsWith("https://"))
@@ -1125,8 +1428,7 @@ class MainActivity : Activity() {
             if (!pageLoadFailed && url?.contains("muse.ai") == true) {
                 injectPageFix(view)
                 if (!isPopup) {
-                    detectFrameTheme(accountId)
-                    mainHandler.postDelayed({ captureAvatar(accountId) }, 1500)
+                    mainHandler.postDelayed({ syncPageState(accountId) }, 1500)
                 }
             }
         }
@@ -1350,10 +1652,31 @@ class MainActivity : Activity() {
             popup.settings.userAgentString = view.settings.userAgentString
             CookieManager.getInstance().setAcceptThirdPartyCookies(popup, true)
 
-            val dialog = dialogBuilder()
-                .setView(popup)
-                .setNegativeButton("关闭", null)
-                .create()
+            val dialog = Dialog(
+                this@MainActivity,
+                android.R.style.Theme_Translucent_NoTitleBar
+            )
+            val popupCard = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14), dp(10), dp(14), dp(14))
+                background = roundedBg(R.color.card_bg, 16, R.color.border_color)
+            }
+            val popupHeader = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            popupHeader.addView(panelText("登录", 16f, bold = true).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
+            })
+            popupHeader.addView(panelButton("关闭") { dialog.dismiss() })
+            popupCard.addView(popupHeader)
+            popup.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            popupCard.addView(popup)
+            dialog.setContentView(popupCard)
             popup.webViewClient = AccountWebViewClient(accountId, isPopup = true)
             popup.webChromeClient = object : WebChromeClient() {
                 override fun onCloseWindow(window: WebView) {
@@ -1370,13 +1693,16 @@ class MainActivity : Activity() {
                 view.reload()
             }
             dialog.show()
-            dialog.window?.setBackgroundDrawable(
-                ColorDrawable(themedColor(R.color.app_bg))
-            )
-            dialog.window?.setLayout(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                (resources.displayMetrics.heightPixels * 0.9).toInt()
-            )
+            dialog.window?.apply {
+                setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                setDimAmount(0.55f)
+                addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                setLayout(
+                    (resources.displayMetrics.widthPixels * 0.96).toInt(),
+                    (resources.displayMetrics.heightPixels * 0.92).toInt()
+                )
+                setGravity(Gravity.CENTER)
+            }
             val transport = resultMsg.obj as WebView.WebViewTransport
             transport.webView = popup
             resultMsg.sendToTarget()
@@ -1498,19 +1824,37 @@ class MainActivity : Activity() {
                 ) {
                     applyFrameTheme(systemDark())
                 }
-                detectFrameTheme(accountId)
+                syncPageState(accountId)
             }, 300)
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        activeWebView()?.onResume()
+        // Coming back from system settings (accessibility switch, etc.):
+        // refresh the panel status and the rail dot right away instead of
+        // showing stale "未开启" until the user taps 刷新状态.
+        updateSettingsDot()
+        if (panelOpen && ::settingsPanel.isInitialized &&
+            lastAccessEnabled != PhoneAccessibilityService.isEnabled
+        ) {
+            val scrollY = settingsPanel.scrollY
+            openSettingsPanel()
+            settingsPanel.post { settingsPanel.scrollTo(0, scrollY) }
+        }
+        lastAccessEnabled = PhoneAccessibilityService.isEnabled
+    }
+
     override fun onPause() {
-        super.onPause()
+        activeWebView()?.onPause()
+        activeId?.let { if (cookieJarOwnerId == it) saveCookieJar(it) }
         CookieManager.getInstance().flush()
+        super.onPause()
     }
 
     override fun onDestroy() {
-        mainHandler.removeCallbacks(avatarRefresh)
-        mainHandler.removeCallbacks(themeSync)
+        mainHandler.removeCallbacks(pageSync)
         for (webView in webViews.values) webView.destroy()
         webViews.clear()
         super.onDestroy()
@@ -1525,9 +1869,14 @@ class MainActivity : Activity() {
 
     private fun openSettingsPanel() {
         panelOpen = true
+        // Rebuilding the content (toggle flip, status refresh, coming
+        // back from system settings) must not jump the scroll to top.
+        val scrollY = if (::settingsPanel.isInitialized) settingsPanel.scrollY else 0
+        lastAccessEnabled = PhoneAccessibilityService.isEnabled
         settingsPanel.removeAllViews()
         settingsPanel.addView(settingsContent())
         settingsPanel.visibility = View.VISIBLE
+        if (scrollY > 0) settingsPanel.post { settingsPanel.scrollTo(0, scrollY) }
         updateSettingsDot()
     }
 
@@ -1576,6 +1925,7 @@ class MainActivity : Activity() {
         title: String,
         description: String,
         checked: Boolean,
+        registerSwitch: ((Switch) -> Unit)? = null,
         onChange: (Boolean) -> Unit
     ): LinearLayout {
         val row = LinearLayout(this).apply {
@@ -1593,6 +1943,7 @@ class MainActivity : Activity() {
             isChecked = checked
             setOnCheckedChangeListener { _, value -> onChange(value) }
         }
+        registerSwitch?.invoke(toggle)
         row.addView(texts)
         row.addView(toggle)
         return row
@@ -1626,6 +1977,16 @@ class MainActivity : Activity() {
         Toast.makeText(this, "已复制", Toast.LENGTH_SHORT).show()
     }
 
+    private fun settingsStatusText(): String = when {
+        !McpServer.running ->
+            "服务没起来${McpServer.lastError?.let { "（$it）" } ?: ""}，重启软件再试。"
+        ControlSettings.allowControl && PhoneAccessibilityService.isEnabled ->
+            "运行中 · 允许操控"
+        ControlSettings.allowControl ->
+            "运行中 · 操控开关已开，但无障碍服务未开启，还不能动手机"
+        else -> "运行中 · 只看不动"
+    }
+
     private fun settingsContent(): LinearLayout {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1652,19 +2013,16 @@ class MainActivity : Activity() {
         // Service status
         val statusCard = panelCard()
         statusCard.addView(panelText("服务状态", 14f, bold = true))
-        val statusText = when {
-            !McpServer.running ->
-                "服务没起来${McpServer.lastError?.let { "（$it）" } ?: ""}，重启软件再试。"
-            ControlSettings.allowControl && PhoneAccessibilityService.isEnabled ->
-                "运行中 · 允许操控"
-            ControlSettings.allowControl ->
-                "运行中 · 操控开关已开，但无障碍服务未开启，还不能动手机"
-            else -> "运行中 · 只看不动"
-        }
-        statusCard.addView(panelText(statusText, 14f))
+        statusTextView = panelText(settingsStatusText(), 14f)
+        statusCard.addView(statusTextView)
         statusCard.addView(panelText(
             "服务在手机本机运行（端口 8765）。使用时保持软件打开；软件被系统清掉后服务会停，重新打开即可。",
             13f
+        ))
+        statusCard.addView(panelText(
+            if (multiProfileSupported) "账号隔离：独立 profile"
+            else "账号隔离：cookie 罐（切换账号时换登录状态）",
+            13f, muted = true
         ))
         content.addView(statusCard)
 
@@ -1673,11 +2031,12 @@ class MainActivity : Activity() {
         controlCard.addView(switchRow(
             "允许 Muse 操控",
             "打开后，每个账号的 Muse 都能点按、滑动、输入。关掉后只能看，不能动。",
-            ControlSettings.allowControl
+            ControlSettings.allowControl,
+            registerSwitch = { allowControlSwitch = it }
         ) { value ->
             ControlSettings.setAllowControl(value)
             updateSettingsDot()
-            openSettingsPanel()
+            statusTextView?.text = settingsStatusText()
         })
         controlCard.addView(switchRow(
             "每次操控前确认",
@@ -1686,9 +2045,10 @@ class MainActivity : Activity() {
         ) { value -> ControlSettings.setConfirmEach(value) })
         controlCard.addView(buttonRow(panelButton("立即急停", danger = true) {
             ControlSettings.emergencyStop()
+            allowControlSwitch?.isChecked = false
             updateSettingsDot()
+            statusTextView?.text = settingsStatusText()
             Toast.makeText(this, "已急停：操控开关已关", Toast.LENGTH_SHORT).show()
-            openSettingsPanel()
         }))
         content.addView(controlCard)
 
@@ -1721,7 +2081,7 @@ class MainActivity : Activity() {
         ) { value ->
             ControlSettings.setShowUserAvatar(value)
             refreshRail()
-            if (value) activeId?.let { captureAvatar(it) }
+            if (value) activeId?.let { syncPageState(it) }
         })
         content.addView(avatarCard)
 
@@ -1837,41 +2197,17 @@ class MainActivity : Activity() {
 
     private fun decodeAvatar(account: Account): Bitmap? {
         val data = account.avatarBase64 ?: return null
+        val hash = data.hashCode()
+        avatarBitmapCache[account.id]?.let { (cachedHash, bitmap) ->
+            if (cachedHash == hash) return bitmap
+        }
         return try {
             val bytes = Base64.decode(data, Base64.NO_WRAP)
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.also {
+                avatarBitmapCache[account.id] = hash to it
+            }
         } catch (e: Exception) {
             null
-        }
-    }
-
-    /**
-     * Read the signed-in user's avatar from the Muse page (same evidence
-     * rules as the desktop app, simplified): account-area context, a known
-     * avatar host, or an avatar URL path is required; logos, GitHub marks
-     * and chat-area images are excluded. Falls back to the initial letter.
-     */
-    private fun captureAvatar(accountId: String) {
-        val webView = webViews[accountId] ?: return
-        if (accountId != activeId) return
-        val url = webView.url ?: return
-        if (!url.contains("muse.ai")) return
-        webView.evaluateJavascript(AVATAR_SCRIPT) { result ->
-            // evaluateJavascript JSON-encodes the JS string result, so it
-            // arrives quoted/escaped: unwrap one level before parsing.
-            val found = try {
-                val unwrapped = JSONArray("[" + (result ?: "\"\"") + "]")
-                    .optString(0, "{}")
-                JSONObject(unwrapped).optString("url")
-            } catch (e: Exception) {
-                ""
-            }
-            if (found.isEmpty()) return@evaluateJavascript
-            if (found.startsWith("data:image")) {
-                saveAvatarDataUrl(accountId, found)
-            } else if (found.startsWith("https://")) {
-                downloadAvatar(accountId, found)
-            }
         }
     }
 
@@ -1933,6 +2269,7 @@ class MainActivity : Activity() {
         private const val PREFS = "accounts"
         private const val KEY_ACCOUNTS = "accounts_json"
         private const val KEY_ACTIVE = "active_id"
+        private const val KEY_COOKIES_PREFIX = "cookies_"
         private const val REQUEST_FILE = 1001
         private const val REQUEST_MEDIA = 1002
 
@@ -2062,7 +2399,10 @@ class MainActivity : Activity() {
                 candidates.push({ el, src, score });
               };
               document.querySelectorAll('img').forEach(img => consider(img, img.currentSrc || img.src));
-              document.querySelectorAll('*').forEach(el => {
+              // Only elements with an inline background can carry an
+              // avatar image; scanning every element with
+              // getComputedStyle was a major source of jank.
+              document.querySelectorAll('[style*="background"]').forEach(el => {
                 const bg = getComputedStyle(el).backgroundImage || '';
                 const m = bg.match(/url\(["']?(https:[^"')]+)["']?\)/);
                 if (m) consider(el, m[1]);
@@ -2082,6 +2422,10 @@ class MainActivity : Activity() {
             })()
         """.trimIndent()
 
+        // Appearance + avatar in one evaluation (see syncPageState).
+        private val PAGE_STATE_SCRIPT =
+            "(() => JSON.stringify({t: " + THEME_SCRIPT +
+                ", a: " + AVATAR_SCRIPT + "}))()"
     }
 }
 
