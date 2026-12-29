@@ -2460,12 +2460,12 @@ class MainActivity : Activity() {
     companion object {
         const val DIALOG_FIX_JS = """
 (function() {
-  if (window.__museDlgFixV4) {
-    window.__museDlgFixV4.schedule(true);
+  if (window.__museDlgFixV5) {
+    window.__museDlgFixV5.schedule(true);
     return;
   }
 
-  var STYLE_ID = '__muse_dlg_fix_v4_css';
+  var STYLE_ID = '__muse_dlg_fix_v5_css';
   var CSS_TEXT = [
     '[role="dialog"]:not([data-side]):not([data-radix-popper-content-wrapper] *):not([data-floating-ui-portal] *),',
     '[aria-modal="true"]:not([role="menu"]):not([role="listbox"]):not([role="tooltip"]):not([data-side]){',
@@ -2498,7 +2498,7 @@ class MainActivity : Activity() {
     '}'
   ].join('');
 
-  ['__muse_dlg_fix_v2_css', '__muse_dlg_fix_v3_css'].forEach(function(id) {
+  ['__muse_dlg_fix_v2_css', '__muse_dlg_fix_v3_css', '__muse_dlg_fix_v4_css'].forEach(function(id) {
     var oldSt = document.getElementById(id);
     if (oldSt) oldSt.remove();
   });
@@ -2682,7 +2682,7 @@ class MainActivity : Activity() {
     return list.length > 0;
   }
 
-  var rafId = 0, timerId = 0, pendingForce = false;
+  var rafId = 0, pendingForce = false, refitTimers = [];
   function schedule(force) {
     if (force) pendingForce = true;
     if (rafId) return;
@@ -2694,20 +2694,27 @@ class MainActivity : Activity() {
       var doForce = pendingForce;
       pendingForce = false;
       var hasDialog = fitAll(doForce);
-      /* Second pass after async content settles; no dialog, no timer. */
+      /* First fit can run before async content loads and size the
+         dialog wrong (too tall); refit as content settles.
+         No dialog, no timers. */
+      refitTimers.forEach(clearTimeout);
+      refitTimers = [];
       if (hasDialog) {
-        clearTimeout(timerId);
-        timerId = setTimeout(function() { fitAll(false); }, 180);
+        [180, 500, 1000].forEach(function(ms) {
+          refitTimers.push(setTimeout(function() { fitAll(false); }, ms));
+        });
       }
     };
     rafId = requestAnimationFrame(run);
     setTimeout(run, 80);
   }
 
-  document.addEventListener('click', function() { schedule(false); }, { capture: true, passive: true });
+  /* Bubble phase: the page's own click handler opens the dialog
+     first, so a newly opened dialog is already there to fit. */
+  document.addEventListener('click', function() { schedule(false); }, { passive: true });
   window.addEventListener('resize', function() { schedule(true); }, { passive: true });
 
-  window.__museDlgFixV4 = { fitAll: fitAll, schedule: schedule };
+  window.__museDlgFixV5 = { fitAll: fitAll, schedule: schedule };
   schedule(true);
 })();
 """
