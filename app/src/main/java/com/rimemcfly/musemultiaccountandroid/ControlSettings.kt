@@ -13,6 +13,8 @@ object ControlSettings {
     private const val KEY_TOKEN = "token"
     private const val KEY_SHOW_AVATAR = "show_user_avatar"
     private const val KEY_PROXY = "local_proxy"
+    private const val KEY_PROXY_MANUAL = "proxy_manual"
+    private const val KEY_AUTO_PROXY_TRIED = "auto_proxy_tried"
 
     @Volatile var allowControl: Boolean = false
         private set
@@ -22,8 +24,17 @@ object ControlSettings {
         private set
     @Volatile var token: String = ""
         private set
-    /** Optional local proxy "host:port" for the WebViews; empty = system default. */
+    /**
+     * Optional local proxy for the WebViews, "host:port" (HTTP) or
+     * "socks5://host:port"; empty = system default.
+     */
     @Volatile var proxy: String = ""
+        private set
+    /** True once the user filled in or cleared the proxy by hand. */
+    @Volatile var proxyManual: Boolean = false
+        private set
+    /** True once automatic local-proxy detection has run. */
+    @Volatile var autoProxyTried: Boolean = false
         private set
 
     private lateinit var prefs: SharedPreferences
@@ -34,6 +45,8 @@ object ControlSettings {
         confirmEach = prefs.getBoolean(KEY_CONFIRM, false)
         showUserAvatar = prefs.getBoolean(KEY_SHOW_AVATAR, true)
         proxy = prefs.getString(KEY_PROXY, "") ?: ""
+        proxyManual = prefs.getBoolean(KEY_PROXY_MANUAL, false)
+        autoProxyTried = prefs.getBoolean(KEY_AUTO_PROXY_TRIED, false)
         token = prefs.getString(KEY_TOKEN, null) ?: newToken().also {
             prefs.edit().putString(KEY_TOKEN, it).apply()
         }
@@ -54,9 +67,22 @@ object ControlSettings {
         prefs.edit().putBoolean(KEY_SHOW_AVATAR, value).apply()
     }
 
-    fun setProxy(value: String) {
+    /**
+     * @param manual true when the user typed/cleared the proxy in Settings;
+     * after that, automatic detection must not refill it on its own.
+     */
+    fun setProxy(value: String, manual: Boolean = false) {
         proxy = value.trim()
-        prefs.edit().putString(KEY_PROXY, proxy).apply()
+        if (manual) proxyManual = true
+        prefs.edit()
+            .putString(KEY_PROXY, proxy)
+            .putBoolean(KEY_PROXY_MANUAL, proxyManual)
+            .apply()
+    }
+
+    fun setAutoProxyTried() {
+        autoProxyTried = true
+        prefs.edit().putBoolean(KEY_AUTO_PROXY_TRIED, true).apply()
     }
 
     fun rotateToken(): String {

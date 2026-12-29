@@ -119,18 +119,25 @@ Safety / 安全：
 
 ## Page won't load / 网页打不开
 
-If muse.ai does not load (the app retries a few times, then shows its own
-error page), the usual cause is a proxy / VPN that does not cover this app.
-Add "Muse 多账号安卓版" to your proxy / VPN app list, or open Settings in
-the app and fill in "本机代理" (local proxy) with your proxy's host:port,
-for example `127.0.0.1:7890`. Clearing it restores the system default. The
-proxy setting applies to every account page in the app.
+If muse.ai does not load, the app first probes common local proxy ports
+(7890, 10809, 10808, ...) on 127.0.0.1 and automatically uses the first one
+that can reach auth.muse.ai; it also retries a few times before showing its
+own error page. The usual cause is proxy / VPN rules that do not cover
+`*.muse.ai`, so the direct connection gets reset: add `*.muse.ai` to your
+proxy rules and "Muse 多账号安卓版" to your proxy / VPN app list. You can
+also open Settings in the app, tap "自动探测" (auto-detect), or fill in
+"本机代理" (local proxy) yourself, for example `127.0.0.1:7890` (SOCKS5:
+`socks5://127.0.0.1:10808`). With a proxy set, all page traffic goes
+through it. Clearing it restores the system default and stops auto-fill.
 
-如果 muse.ai 打不开（软件会自动重试几次，仍不行会显示软件内的错误页），
-最常见原因是代理 / VPN 没有包含这个软件。把「Muse 多账号安卓版」加入
-代理 / VPN 的应用列表，或者打开软件「设置」，在「本机代理」里填代理的
-host:port，例如 `127.0.0.1:7890`。清空则恢复系统默认。代理设置对软件里
-所有账号页面生效。
+如果 muse.ai 打不开，软件会先自动探测本机常见代理端口（7890、10809、
+10808 等），找到能连 auth.muse.ai 的就自动使用，并自动重试几次，仍不行
+才显示软件内的错误页。最常见原因是代理 / VPN 规则没覆盖 `*.muse.ai`，
+直连被重置：把 `*.muse.ai` 加入代理规则，并把「Muse 多账号安卓版」
+加入代理 / VPN 的应用列表。也可以打开软件「设置」，点「自动探测」，或在
+「本机代理」里自己填，例如 `127.0.0.1:7890`（SOCKS5 填
+`socks5://127.0.0.1:10808`）。填了代理后页面流量全部走代理。清空则恢复
+系统默认，之后不再自动填。
 
 ## Known limitations / 已知限制
 

@@ -57,7 +57,10 @@ import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URL
 import java.util.UUID
 import java.util.concurrent.Executor
@@ -96,6 +99,8 @@ class MainActivity : Activity() {
     private lateinit var backButton: View
     private lateinit var forwardButton: View
 
+    @Volatile private var proxyDetecting = false
+    private var proxyInputRef: EditText? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingPermissionRequest: PermissionRequest? = null
 
@@ -301,7 +306,7 @@ class MainActivity : Activity() {
             val item = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(dp(64), dp(66))
+                layoutParams = LinearLayout.LayoutParams(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT)
                     .apply { if (index > 0) topMargin = dp(6) }
                 setPadding(dp(2), dp(4), dp(2), dp(3))
                 if (selected) {
@@ -605,9 +610,10 @@ class MainActivity : Activity() {
             if (proxy.isBlank()) {
                 ProxyController.getInstance().clearProxyOverride(executor) {}
             } else {
+                // No addDirect() fallback: with a proxy set, everything
+                // (auth.muse.ai included) must go through it, never direct.
                 val config = ProxyConfig.Builder()
                     .addProxyRule(proxy)
-                    .addDirect()
                     .build()
                 ProxyController.getInstance().setProxyOverride(config, executor) {}
             }
@@ -617,9 +623,9 @@ class MainActivity : Activity() {
     }
 
     private fun isValidProxy(value: String): Boolean {
-        val match = Regex("^([A-Za-z0-9._-]+):([0-9]{1,5})$").matchEntire(value.trim())
-            ?: return false
-        val port = match.groupValues[2].toIntOrNull() ?: return false
+        val match = Regex("^(socks5://|socks://|http://|https://)?([A-Za-z0-9._-]+):([0-9]{1,5})$")
+            .matchEntire(value.trim()) ?: return false
+        val port = match.groupValues[3].toIntOrNull() ?: return false
         return port in 1..65535
     }
 
@@ -628,12 +634,24 @@ class MainActivity : Activity() {
         private val isPopup: Boolean = false
     ) : WebViewClient() {
         private var retryCount = 0
+        /** True while an in-app page (reconnecting / error) is displayed. */
         var showingError = false
             private set
+        /**
+         * True when the current main-frame load failed. The raw error page
+         * also fires onPageFinished; without this flag that reset the retry
+         * counter every time, so retries never ran out and the in-app error
+         * page never appeared.
+         */
+        private var pageLoadFailed = false
+        /** Invalidates pending retry/detect callbacks after a manual reload. */
+        private var generation = 0
 
         fun resetErrorState() {
             retryCount = 0
             showingError = false
+            pageLoadFailed = false
+            generation++
         }
 
         override fun shouldOverrideUrlLoading(
@@ -653,6 +671,14 @@ class MainActivity : Activity() {
             return false
         }
 
+        override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+            // Only a real web navigation clears the failure flag; the
+            // in-app reconnecting/error pages must not.
+            if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+                pageLoadFailed = false
+            }
+        }
+
         override fun onReceivedError(
             view: WebView,
             request: WebResourceRequest,
@@ -660,21 +686,50 @@ class MainActivity : Activity() {
         ) {
             if (!request.isForMainFrame) return
             val failedUrl = request.url.toString()
-            if (showingError || failedUrl.startsWith("data:") ||
-                failedUrl.startsWith("about:")
-            ) return
+            if (failedUrl.startsWith("data:") || failedUrl.startsWith("about:")) return
+            pageLoadFailed = true
+            if (showingError) return
+            // Cover the raw ERR_ page right away with our own page.
+            showInAppPage(view, reconnectingPageHtml())
+            val gen = generation
+            val canAutoDetect = !isPopup && ControlSettings.proxy.isBlank() &&
+                !ControlSettings.proxyManual && !ControlSettings.autoProxyTried
+            if (canAutoDetect) {
+                // Likely the proxy/VPN rules miss auth.muse.ai and the direct
+                // connection gets reset. Probe common local proxy ports once.
+                autoDetectProxy { found ->
+                    if (gen != generation) return@autoDetectProxy
+                    if (found != null) {
+                        resetErrorState()
+                        view.loadUrl(HOME_URL)
+                    } else {
+                        scheduleRetryOrError(view, gen)
+                    }
+                }
+            } else {
+                scheduleRetryOrError(view, gen)
+            }
+        }
+
+        private fun scheduleRetryOrError(view: WebView, gen: Int) {
             if (retryCount < 3) {
                 val delay = 1000L shl retryCount // 1s, 2s, 4s
                 retryCount++
                 mainHandler.postDelayed({
-                    if (!showingError) view.loadUrl(failedUrl, mapOf("Cache-Control" to "no-cache"))
+                    if (gen != generation) return@postDelayed
+                    showingError = false
+                    pageLoadFailed = false
+                    // Retry from home, not the stale auth URL that failed.
+                    view.loadUrl(HOME_URL, mapOf("Cache-Control" to "no-cache"))
                 }, delay)
             } else {
-                showingError = true
-                view.loadDataWithBaseURL(
-                    null, errorPageHtml(), "text/html", "utf-8", null
-                )
+                showInAppPage(view, errorPageHtml())
             }
+        }
+
+        private fun showInAppPage(view: WebView, html: String) {
+            showingError = true
+            view.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
         }
 
         override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
@@ -684,19 +739,163 @@ class MainActivity : Activity() {
         override fun onPageFinished(view: WebView, url: String?) {
             CookieManager.getInstance().flush()
             updateNavButtons()
-            if (!showingError && url != null &&
+            if (!pageLoadFailed && !showingError && url != null &&
                 (url.startsWith("http://") || url.startsWith("https://"))
             ) {
                 retryCount = 0
             }
-            if (!isPopup && url?.contains("muse.ai") == true) {
+            if (!isPopup && !pageLoadFailed && url?.contains("muse.ai") == true) {
                 mainHandler.postDelayed({ captureAvatar(accountId) }, 1500)
             }
         }
     }
 
+    // ------------------------------------------------------ proxy detection
+
+    /**
+     * Probe common local proxy ports on 127.0.0.1 and apply the first one
+     * that can CONNECT to auth.muse.ai:443. Runs on a background thread;
+     * [onResult] is called on the main thread with the proxy rule applied
+     * ("127.0.0.1:7890" or "socks5://127.0.0.1:10808"), or null.
+     * Only loopback is contacted, and no user data is sent — just a CONNECT
+     * handshake to check the proxy can reach the auth host.
+     */
+    private fun autoDetectProxy(onResult: (String?) -> Unit) {
+        if (proxyDetecting) {
+            onResult(null)
+            return
+        }
+        proxyDetecting = true
+        ControlSettings.setAutoProxyTried()
+        thread(name = "proxy-detect") {
+            val found = try {
+                detectLocalProxy()
+            } catch (e: Exception) {
+                null
+            }
+            mainHandler.post {
+                proxyDetecting = false
+                if (found != null) {
+                    ControlSettings.setProxy(found)
+                    applyProxy(found)
+                    proxyInputRef?.setText(found)
+                    Toast.makeText(
+                        this, "已自动使用本机代理 $found", Toast.LENGTH_LONG
+                    ).show()
+                }
+                onResult(found)
+            }
+        }
+    }
+
+    /** Scan ports in parallel; prefer the earliest port in the list. */
+    private fun detectLocalProxy(): String? {
+        val ports = listOf(
+            7890, 7897, 10809, 10808, 2080, 1080,
+            8080, 6152, 8118, 33210, 20171, 20172
+        )
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(ports.size)
+        try {
+            val futures = ports.map { port ->
+                pool.submit<String?> {
+                    when {
+                        probeHttpProxy(port) -> "127.0.0.1:$port"
+                        probeSocks5Proxy(port) -> "socks5://127.0.0.1:$port"
+                        else -> null
+                    }
+                }
+            }
+            for (future in futures) {
+                val result = try {
+                    future.get(4, java.util.concurrent.TimeUnit.SECONDS)
+                } catch (e: Exception) {
+                    null
+                }
+                if (result != null) return result
+            }
+            return null
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    private fun probeHttpProxy(port: Int): Boolean = try {
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress("127.0.0.1", port), 700)
+            socket.soTimeout = 900
+            val out = socket.getOutputStream()
+            out.write(
+                ("CONNECT auth.muse.ai:443 HTTP/1.1\r\n" +
+                    "Host: auth.muse.ai:443\r\n\r\n").toByteArray()
+            )
+            out.flush()
+            val line = socket.getInputStream().bufferedReader().readLine() ?: ""
+            line.contains(" 200")
+        }
+    } catch (e: Exception) {
+        false
+    }
+
+    private fun probeSocks5Proxy(port: Int): Boolean = try {
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress("127.0.0.1", port), 700)
+            socket.soTimeout = 900
+            val out = socket.getOutputStream()
+            val input = DataInputStream(socket.getInputStream())
+            // Greeting: SOCKS5, one method, no authentication.
+            out.write(byteArrayOf(0x05, 0x01, 0x00))
+            out.flush()
+            val greeting = ByteArray(2)
+            input.readFully(greeting)
+            if (greeting[0] != 0x05.toByte() || greeting[1] != 0x00.toByte()) {
+                return@use false
+            }
+            // CONNECT auth.muse.ai:443 by domain name.
+            val host = "auth.muse.ai".toByteArray()
+            out.write(
+                byteArrayOf(0x05, 0x01, 0x00, 0x03, host.size.toByte()) +
+                    host + byteArrayOf(0x01, 0xBB.toByte())
+            )
+            out.flush()
+            val head = ByteArray(4)
+            input.readFully(head)
+            if (head[0] != 0x05.toByte() || head[1] != 0x00.toByte()) {
+                return@use false
+            }
+            // Drain the bound address so the handshake completes cleanly.
+            val rest = when (head[3].toInt()) {
+                0x01 -> 4 + 2
+                0x03 -> input.readUnsignedByte() + 2
+                0x04 -> 16 + 2
+                else -> return@use false
+            }
+            input.readFully(ByteArray(rest))
+            true
+        }
+    } catch (e: Exception) {
+        false
+    }
+
+    /** In-app page shown while retrying / probing for a local proxy. */
+    private fun reconnectingPageHtml(): String = inAppPageHtml(
+        "正在重新连接…",
+        "<p>页面没打开，正在自动重试，并检查本机有没有可用的代理。" +
+            "稍等几秒，成功后会自动进入页面。</p>"
+    )
+
     /** In-app error page in desktop colours; never show the raw ERR_ page. */
-    private fun errorPageHtml(): String {
+    private fun errorPageHtml(): String = inAppPageHtml(
+        "连不上 muse.ai",
+        "<p>页面加载失败，自动重试和本机代理探测都没成功。最常见的原因是" +
+            "代理 / VPN 的规则没有覆盖 auth.muse.ai（直连会被重置）：" +
+            "请把 *.muse.ai 加入代理规则，并把「Muse 多账号安卓版」加入" +
+            "代理 / VPN 的应用列表；或者在软件的「设置」里填本机代理端口" +
+            "（例如 127.0.0.1:7890），也可以点「自动探测」再试一次。</p>" +
+            "<p>处理好后点下面按钮重新加载。</p>" +
+            "<a href=\"$HOME_URL\">重新加载</a>"
+    )
+
+    private fun inAppPageHtml(title: String, bodyHtml: String): String {
         fun hex(res: Int) = String.format("#%06X", 0xFFFFFF and getColor(res))
         return """
             <!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -712,12 +911,8 @@ class MainActivity : Activity() {
               a{display:inline-block;margin-top:8px;padding:9px 18px;border-radius:9px;
                 background:${hex(R.color.primary_color)};color:#fff;text-decoration:none;font-size:14px}
             </style></head><body><div class="card">
-            <h1>连不上 muse.ai</h1>
-            <p>页面加载失败，自动重试了几次还是不行。最常见的原因是代理 / VPN
-            没有包含这个软件：请把「Muse 多账号安卓版」加入代理 / VPN 的应用列表，
-            或者在软件的「设置」里填本机代理（例如 127.0.0.1:7890）。</p>
-            <p>处理好后点下面按钮重新加载。</p>
-            <a href="$HOME_URL">重新加载</a>
+            <h1>$title</h1>
+            $bodyHtml
             </div></body></html>
         """.trimIndent()
     }
@@ -1107,9 +1302,10 @@ class MainActivity : Activity() {
         val proxyCard = panelCard()
         proxyCard.addView(panelText("本机代理", 14f, bold = true))
         proxyCard.addView(panelText(
-            "网页打不开时，先把本软件加入代理 / VPN 的应用列表；不行再在这里填" +
-                "本机代理地址（例如 127.0.0.1:7890）。保存后对软件里所有账号页面生效，" +
-                "清空则恢复系统默认。",
+            "网页打不开时，软件会自动探测本机常见代理端口并填到这里。" +
+                "也可以自己填本机代理地址（例如 127.0.0.1:7890，SOCKS5 填 " +
+                "socks5://127.0.0.1:10808）。保存后对软件里所有账号页面生效，" +
+                "全部流量都走代理；清空则恢复系统默认，之后不再自动填。",
             13f, muted = true
         ))
         val proxyInput = EditText(this).apply {
@@ -1125,33 +1321,51 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(8); bottomMargin = dp(4) }
         }
+        proxyInputRef = proxyInput
         proxyCard.addView(proxyInput)
         proxyCard.addView(buttonRow(
             panelButton("保存代理") {
                 val value = proxyInput.text.toString().trim()
                 when {
                     value.isEmpty() -> {
-                        ControlSettings.setProxy("")
+                        ControlSettings.setProxy("", manual = true)
                         applyProxy("")
                         Toast.makeText(this, "已清空代理，恢复系统默认", Toast.LENGTH_SHORT).show()
                         reloadActive()
                     }
                     !isValidProxy(value) ->
                         Toast.makeText(
-                            this, "格式不对：填 host:port，例如 127.0.0.1:7890",
+                            this, "格式不对：填 host:port，例如 127.0.0.1:7890，" +
+                                "SOCKS5 填 socks5://127.0.0.1:10808",
                             Toast.LENGTH_LONG
                         ).show()
                     else -> {
-                        ControlSettings.setProxy(value)
+                        ControlSettings.setProxy(value, manual = true)
                         applyProxy(value)
                         Toast.makeText(this, "代理已保存", Toast.LENGTH_SHORT).show()
                         reloadActive()
                     }
                 }
             },
+            panelButton("自动探测") {
+                Toast.makeText(this, "正在探测本机代理…", Toast.LENGTH_SHORT).show()
+                autoDetectProxy { found ->
+                    if (found != null) {
+                        proxyInput.setText(found)
+                        reloadActive()
+                    } else {
+                        Toast.makeText(
+                            this,
+                            "没探测到能连 auth.muse.ai 的本机代理：" +
+                                "确认代理软件已打开，或手动填端口",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            },
             panelButton("清空") {
                 proxyInput.setText("")
-                ControlSettings.setProxy("")
+                ControlSettings.setProxy("", manual = true)
                 applyProxy("")
                 Toast.makeText(this, "已清空代理，恢复系统默认", Toast.LENGTH_SHORT).show()
                 reloadActive()
