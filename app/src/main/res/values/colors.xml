@@ -7,4 +7,8 @@
     <color name="avatar_background">#8FA3B8</color>
     <color name="avatar_selected_ring">#5B7A99</color>
     <color name="icon_background">#F2F4F7</color>
+    <color name="panel_background">#F2F4F7</color>
+    <color name="card_background">#FFFFFF</color>
+    <color name="status_on">#4C956C</color>
+    <color name="status_off">#9AA7B5</color>
 </resources>

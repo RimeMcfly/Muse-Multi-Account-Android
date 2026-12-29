@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Muse 多账号安卓版</string>
+    <string name="accessibility_description">让每个账号的 Muse 看手机屏幕并操控点按、滑动和输入。只在你打开软件里的「允许 Muse 操控」时才会动手机。</string>
 </resources>

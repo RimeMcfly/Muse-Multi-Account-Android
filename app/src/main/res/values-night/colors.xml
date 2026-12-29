@@ -6,4 +6,8 @@
     <color name="avatar_background">#5C6B7D</color>
     <color name="avatar_selected_ring">#8FA9C4</color>
     <color name="icon_background">#F2F4F7</color>
+    <color name="panel_background">#1B1F25</color>
+    <color name="card_background">#262C35</color>
+    <color name="status_on">#6FBF8F</color>
+    <color name="status_off">#6B7684</color>
 </resources>

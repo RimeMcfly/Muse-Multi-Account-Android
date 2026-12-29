@@ -4,13 +4,26 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.util.Base64
 import android.os.Message
 import android.view.Gravity
 import android.view.View
@@ -22,7 +35,10 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
+import android.widget.Switch
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -34,7 +50,11 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.UUID
+import kotlin.concurrent.thread
 
 /**
  * Muse 多账号安卓版 / Muse Multi-Account Android.
@@ -48,7 +68,7 @@ import java.util.UUID
  */
 class MainActivity : Activity() {
 
-    private data class Account(val id: String, var name: String)
+    private data class Account(val id: String, var name: String, var avatarBase64: String? = null)
 
     private val accounts = mutableListOf<Account>()
     private val webViews = mutableMapOf<String, WebView>()
@@ -56,6 +76,16 @@ class MainActivity : Activity() {
 
     private lateinit var railList: LinearLayout
     private lateinit var container: FrameLayout
+    private lateinit var settingsPanel: ScrollView
+    private lateinit var settingsDot: View
+    private var panelOpen = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val avatarRefresh = object : Runnable {
+        override fun run() {
+            activeId?.let { captureAvatar(it) }
+            mainHandler.postDelayed(this, 30_000)
+        }
+    }
     private lateinit var backButton: TextView
     private lateinit var forwardButton: TextView
 
@@ -67,11 +97,32 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ControlSettings.init(this)
+        McpServer.confirmHandler = { action -> confirmControlAction(action) }
+        McpServer.start(this)
         loadAccounts()
         buildUi()
         val startId = activeId?.takeIf { id -> accounts.any { it.id == id } }
             ?: accounts.first().id
         switchTo(startId)
+        mainHandler.postDelayed(avatarRefresh, 30_000)
+    }
+
+    /** Per-action confirmation dialog, called from the MCP server thread. */
+    private fun confirmControlAction(action: String): Boolean {
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var allowed = false
+        mainHandler.post {
+            AlertDialog.Builder(this)
+                .setTitle("Muse 想操控手机")
+                .setMessage("$action\n\n每个账号的 Muse 共用同一条通道。允许吗？")
+                .setPositiveButton("允许") { _, _ -> allowed = true; latch.countDown() }
+                .setNegativeButton("拒绝") { _, _ -> latch.countDown() }
+                .setOnCancelListener { latch.countDown() }
+                .show()
+        }
+        latch.await(30, java.util.concurrent.TimeUnit.SECONDS)
+        return allowed
     }
 
     // ------------------------------------------------------------------ UI
@@ -102,6 +153,41 @@ class MainActivity : Activity() {
 
         rail.addView(railButton("+") { promptAddAccount() })
 
+        val settingsButton = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(6), 0, dp(6))
+            setOnClickListener { toggleSettingsPanel() }
+        }
+        val settingsIcon = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(28))
+        }
+        settingsIcon.addView(TextView(this).apply {
+            text = "▭"
+            textSize = 20f
+            gravity = Gravity.CENTER
+            setTextColor(getColor(R.color.rail_text))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        })
+        settingsDot = View(this).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(8), dp(8), Gravity.TOP or Gravity.END)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(getColor(R.color.status_off))
+            }
+        }
+        settingsIcon.addView(settingsDot)
+        settingsButton.addView(settingsIcon)
+        settingsButton.addView(TextView(this).apply {
+            text = "设置"
+            textSize = 11f
+            gravity = Gravity.CENTER
+            setTextColor(getColor(R.color.rail_text))
+        })
+        rail.addView(settingsButton)
+
         val divider = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(1)
@@ -117,13 +203,22 @@ class MainActivity : Activity() {
         rail.addView(railButton("↻") { activeWebView()?.reload() })
 
         container = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        settingsPanel = buildSettingsPanel()
+        settingsPanel.visibility = View.GONE
+        val content = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.MATCH_PARENT, 1f
             )
+            addView(container)
+            addView(settingsPanel)
         }
 
         root.addView(rail)
-        root.addView(container)
+        root.addView(content)
         setContentView(root)
         refreshRail()
     }
@@ -154,18 +249,37 @@ class MainActivity : Activity() {
                     true
                 }
             }
-            val avatar = TextView(this).apply {
-                text = account.name.trim().firstOrNull()?.uppercase() ?: "M"
-                textSize = 18f
-                typeface = Typeface.DEFAULT_BOLD
-                gravity = Gravity.CENTER
-                setTextColor(Color.WHITE)
-                layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(getColor(R.color.avatar_background))
-                    if (selected) {
-                        setStroke(dp(3), getColor(R.color.avatar_selected_ring))
+            val bitmap = if (ControlSettings.showUserAvatar) decodeAvatar(account) else null
+            val avatar: View = if (bitmap != null) {
+                ImageView(this).apply {
+                    setImageBitmap(bitmap)
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        if (selected) setStroke(dp(3), getColor(R.color.avatar_selected_ring))
+                    }
+                    clipToOutline = true
+                    outlineProvider = object : android.view.ViewOutlineProvider() {
+                        override fun getOutline(view: View, outline: android.graphics.Outline) {
+                            outline.setOval(0, 0, view.width, view.height)
+                        }
+                    }
+                }
+            } else {
+                TextView(this).apply {
+                    text = account.name.trim().firstOrNull()?.uppercase() ?: "M"
+                    textSize = 18f
+                    typeface = Typeface.DEFAULT_BOLD
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(getColor(R.color.avatar_background))
+                        if (selected) {
+                            setStroke(dp(3), getColor(R.color.avatar_selected_ring))
+                        }
                     }
                 }
             }
@@ -203,7 +317,10 @@ class MainActivity : Activity() {
             val array = JSONArray(raw)
             for (i in 0 until array.length()) {
                 val obj = array.getJSONObject(i)
-                accounts.add(Account(obj.getString("id"), obj.getString("name")))
+                accounts.add(Account(
+                    obj.getString("id"), obj.getString("name"),
+                    obj.optString("avatar").takeIf { it.isNotEmpty() }
+                ))
             }
         }
         if (accounts.isEmpty()) {
@@ -215,7 +332,8 @@ class MainActivity : Activity() {
     private fun saveAccounts() {
         val array = JSONArray()
         for (account in accounts) {
-            array.put(JSONObject().put("id", account.id).put("name", account.name))
+            array.put(JSONObject().put("id", account.id).put("name", account.name)
+                .put("avatar", account.avatarBase64 ?: ""))
         }
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
             .putString(KEY_ACCOUNTS, array.toString())
@@ -224,6 +342,7 @@ class MainActivity : Activity() {
     }
 
     private fun switchTo(id: String) {
+        closeSettingsPanel()
         activeId = id
         val webView = webViews.getOrPut(id) { createWebView(id) }
         for ((otherId, other) in webViews) {
@@ -367,29 +486,29 @@ class MainActivity : Activity() {
             WebSettingsCompat.setAlgorithmicDarkeningAllowed(webView.settings, true)
         }
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
-        webView.webViewClient = AccountWebViewClient()
+        webView.webViewClient = AccountWebViewClient(accountId)
         webView.webChromeClient = AccountChromeClient()
         webView.loadUrl(HOME_URL)
         return webView
     }
 
-    private inner class AccountWebViewClient : WebViewClient() {
+    private inner class AccountWebViewClient(
+        private val accountId: String
+    ) : WebViewClient() {
         override fun shouldOverrideUrlLoading(
             view: WebView,
             request: WebResourceRequest
         ): Boolean {
-            val url = request.url
-            val scheme = url.scheme?.lowercase()
+            // Every http/https navigation stays inside the account WebView —
+            // muse.ai, sign-in redirects and any link — so opening and
+            // logging in never jumps to the system browser. Only non-web
+            // schemes (tel:, mailto:, intent:, ...) go to other apps.
+            val scheme = request.url.scheme?.lowercase()
             if (scheme != "http" && scheme != "https") {
-                openExternal(url)
+                openExternal(request.url)
                 return true
             }
-            val host = url.host?.lowercase() ?: return false
-            if (isInternalHost(host)) return false
-            // Anything else (help pages, downloads, social links) goes to the
-            // system browser so the account view stays on Muse.
-            openExternal(url)
-            return true
+            return false
         }
 
         override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
@@ -399,12 +518,11 @@ class MainActivity : Activity() {
         override fun onPageFinished(view: WebView, url: String?) {
             CookieManager.getInstance().flush()
             updateNavButtons()
+            if (url?.contains("muse.ai") == true) {
+                mainHandler.postDelayed({ captureAvatar(accountId) }, 1500)
+            }
         }
     }
-
-    private fun isInternalHost(host: String): Boolean =
-        host == "muse.ai" || host.endsWith(".muse.ai") ||
-            host in AUTH_HOSTS || AUTH_SUFFIXES.any { host.endsWith(it) }
 
     private fun openExternal(uri: Uri) {
         try {
@@ -556,6 +674,10 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (panelOpen) {
+            closeSettingsPanel()
+            return
+        }
         val webView = activeWebView()
         if (webView != null && webView.canGoBack()) {
             webView.goBack()
@@ -571,9 +693,327 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(avatarRefresh)
         for (webView in webViews.values) webView.destroy()
         webViews.clear()
         super.onDestroy()
+    }
+
+
+    // --------------------------------------------------------- settings UI
+
+    private fun toggleSettingsPanel() {
+        if (panelOpen) closeSettingsPanel() else openSettingsPanel()
+    }
+
+    private fun openSettingsPanel() {
+        panelOpen = true
+        settingsPanel.removeAllViews()
+        settingsPanel.addView(settingsContent())
+        settingsPanel.visibility = View.VISIBLE
+        updateSettingsDot()
+    }
+
+    private fun closeSettingsPanel() {
+        panelOpen = false
+        if (::settingsPanel.isInitialized) settingsPanel.visibility = View.GONE
+    }
+
+    private fun updateSettingsDot() {
+        if (!::settingsDot.isInitialized) return
+        val on = ControlSettings.allowControl && PhoneAccessibilityService.isEnabled
+        (settingsDot.background as? GradientDrawable)?.setColor(
+            getColor(if (on) R.color.status_on else R.color.status_off)
+        )
+    }
+
+    private fun buildSettingsPanel(): ScrollView = ScrollView(this).apply {
+        layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        setBackgroundColor(getColor(R.color.panel_background))
+        isVerticalScrollBarEnabled = false
+    }
+
+    private fun panelText(text: String, size: Float, bold: Boolean = false): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = size
+            if (bold) typeface = Typeface.DEFAULT_BOLD
+            setTextColor(getColor(R.color.rail_text))
+            setPadding(0, dp(2), 0, dp(2))
+        }
+
+    private fun panelCard(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(16), dp(14), dp(16), dp(14))
+        background = GradientDrawable().apply {
+            cornerRadius = dp(12).toFloat()
+            setColor(getColor(R.color.card_background))
+            setStroke(dp(1), getColor(R.color.rail_divider))
+        }
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { setMargins(0, 0, 0, dp(12)) }
+    }
+
+    private fun switchRow(
+        title: String,
+        description: String,
+        checked: Boolean,
+        onChange: (Boolean) -> Unit
+    ): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        texts.addView(panelText(title, 16f, bold = true))
+        texts.addView(panelText(description, 13f))
+        val toggle = Switch(this).apply {
+            isChecked = checked
+            setOnCheckedChangeListener { _, value -> onChange(value) }
+        }
+        row.addView(texts)
+        row.addView(toggle)
+        return row
+    }
+
+    private fun panelButton(label: String, onClick: () -> Unit): Button =
+        Button(this).apply {
+            text = label
+            isAllCaps = false
+            setOnClickListener { onClick() }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(4), dp(8), dp(4)) }
+        }
+
+    private fun buttonRow(vararg buttons: Button): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            for (button in buttons) addView(button)
+        }
+
+    private fun copyToClipboard(label: String, value: String) {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText(label, value))
+        Toast.makeText(this, "已复制", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun settingsContent(): LinearLayout {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(24))
+        }
+        content.addView(panelText("设置", 22f, bold = true))
+        content.addView(panelText(
+            "让每个账号的 Muse 看这台手机的屏幕、读界面内容，并操控点按和输入。" +
+                "所有账号共用同一条通道和同一份令牌，不是只有某一个 Muse。点头像回到对话。",
+            14f
+        ))
+
+        // Service status
+        val statusCard = panelCard()
+        statusCard.addView(panelText("服务状态", 16f, bold = true))
+        val statusText = when {
+            !McpServer.running ->
+                "服务没起来${McpServer.lastError?.let { "（$it）" } ?: ""}，重启软件再试。"
+            ControlSettings.allowControl && PhoneAccessibilityService.isEnabled ->
+                "运行中 · 允许操控"
+            ControlSettings.allowControl ->
+                "运行中 · 操控开关已开，但无障碍服务未开启，还不能动手机"
+            else -> "运行中 · 只看不动"
+        }
+        statusCard.addView(panelText(statusText, 14f))
+        statusCard.addView(panelText(
+            "服务在手机本机运行（端口 8765）。使用时保持软件打开；软件被系统清掉后服务会停，重新打开即可。",
+            13f
+        ))
+        content.addView(statusCard)
+
+        // Control switches + emergency stop
+        val controlCard = panelCard()
+        controlCard.addView(switchRow(
+            "允许 Muse 操控",
+            "打开后，每个账号的 Muse 都能点按、滑动、输入。关掉后只能看，不能动。",
+            ControlSettings.allowControl
+        ) { value ->
+            ControlSettings.setAllowControl(value)
+            updateSettingsDot()
+            openSettingsPanel()
+        })
+        controlCard.addView(switchRow(
+            "每次操控前确认",
+            "每一步都先弹窗问你。默认关，Muse 干活更连贯。",
+            ControlSettings.confirmEach
+        ) { value -> ControlSettings.setConfirmEach(value) })
+        controlCard.addView(buttonRow(panelButton("立即急停") {
+            ControlSettings.emergencyStop()
+            updateSettingsDot()
+            Toast.makeText(this, "已急停：操控开关已关", Toast.LENGTH_SHORT).show()
+            openSettingsPanel()
+        }))
+        content.addView(controlCard)
+
+        // Accessibility
+        val accessCard = panelCard()
+        accessCard.addView(panelText("无障碍服务", 16f, bold = true))
+        accessCard.addView(panelText(
+            if (PhoneAccessibilityService.isEnabled) "已开启，Muse 可以看屏幕和操控。"
+            else "未开启。操控手机需要它：点下面按钮去系统设置，打开「Muse 多账号安卓版」。",
+            14f
+        ))
+        accessCard.addView(buttonRow(
+            panelButton("开启无障碍服务") {
+                try {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                } catch (e: Exception) {
+                    Toast.makeText(this, "打不开系统设置", Toast.LENGTH_SHORT).show()
+                }
+            },
+            panelButton("刷新状态") { openSettingsPanel() }
+        ))
+        content.addView(accessCard)
+
+        // Avatar switch
+        val avatarCard = panelCard()
+        avatarCard.addView(switchRow(
+            "头像显示用户头像",
+            "打开时左侧显示每个账号的用户头像（抓不到时显示首字母）。关掉后左侧只显示首字母，已抓到的头像不会被删。",
+            ControlSettings.showUserAvatar
+        ) { value ->
+            ControlSettings.setShowUserAvatar(value)
+            refreshRail()
+            if (value) activeId?.let { captureAvatar(it) }
+        })
+        content.addView(avatarCard)
+
+        // Connection info
+        val connectCard = panelCard()
+        connectCard.addView(panelText("连接信息", 16f, bold = true))
+        connectCard.addView(panelText(
+            "令牌就是连接密码：没有它，谁都连不上这个服务。把地址和令牌一起给 Muse，" +
+                "每个账号的 Muse 用同一份。不要发给别人。手机装 Tailscale 并登录同一账号后，" +
+                "用它的 100.x 地址；没装时用同一局域网的地址。",
+            13f
+        ))
+        val addresses = McpServer.localAddresses()
+        if (addresses.isEmpty()) {
+            connectCard.addView(panelText("还没拿到本机地址：连上 Wi-Fi 或 Tailscale 后点「刷新状态」。", 14f))
+        } else {
+            for (address in addresses) {
+                connectCard.addView(panelText(address, 14f))
+            }
+        }
+        connectCard.addView(buttonRow(
+            panelButton("复制连接令牌") { copyToClipboard("令牌", ControlSettings.token) },
+            panelButton("复制地址") {
+                addresses.firstOrNull()?.let { copyToClipboard("地址", it) }
+                    ?: Toast.makeText(this, "还没有地址", Toast.LENGTH_SHORT).show()
+            },
+            panelButton("更换令牌") {
+                ControlSettings.rotateToken()
+                Toast.makeText(this, "令牌已更换，旧令牌失效", Toast.LENGTH_SHORT).show()
+            }
+        ))
+        content.addView(connectCard)
+        return content
+    }
+
+    // -------------------------------------------------------------- avatar
+
+    private fun decodeAvatar(account: Account): Bitmap? {
+        val data = account.avatarBase64 ?: return null
+        return try {
+            val bytes = Base64.decode(data, Base64.NO_WRAP)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Read the signed-in user's avatar from the Muse page (same evidence
+     * rules as the desktop app, simplified): account-area context, a known
+     * avatar host, or an avatar URL path is required; logos, GitHub marks
+     * and chat-area images are excluded. Falls back to the initial letter.
+     */
+    private fun captureAvatar(accountId: String) {
+        val webView = webViews[accountId] ?: return
+        if (accountId != activeId) return
+        val url = webView.url ?: return
+        if (!url.contains("muse.ai")) return
+        webView.evaluateJavascript(AVATAR_SCRIPT) { result ->
+            val found = try {
+                JSONObject(result ?: "{}").optString("url")
+            } catch (e: Exception) {
+                ""
+            }
+            if (found.isEmpty()) return@evaluateJavascript
+            if (found.startsWith("data:image")) {
+                saveAvatarDataUrl(accountId, found)
+            } else if (found.startsWith("https://")) {
+                downloadAvatar(accountId, found)
+            }
+        }
+    }
+
+    private fun saveAvatarDataUrl(accountId: String, dataUrl: String) {
+        val base64 = dataUrl.substringAfter(",", "")
+        if (base64.isEmpty()) return
+        thread(isDaemon = true) {
+            try {
+                val bytes = Base64.decode(base64, Base64.DEFAULT)
+                val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@thread
+                storeAvatar(accountId, bitmap)
+            } catch (e: Exception) {
+                // keep the previous avatar / initial letter
+            }
+        }
+    }
+
+    private fun downloadAvatar(accountId: String, url: String) {
+        thread(isDaemon = true) {
+            try {
+                val connection = URL(url).openConnection() as HttpURLConnection
+                connection.connectTimeout = 8000
+                connection.readTimeout = 8000
+                CookieManager.getInstance().getCookie("https://muse.ai/")?.let {
+                    connection.setRequestProperty("Cookie", it)
+                }
+                connection.inputStream.use { stream ->
+                    val bitmap = BitmapFactory.decodeStream(stream) ?: return@thread
+                    storeAvatar(accountId, bitmap)
+                }
+            } catch (e: Exception) {
+                // keep the previous avatar / initial letter
+            }
+        }
+    }
+
+    private fun storeAvatar(accountId: String, source: Bitmap) {
+        val size = minOf(source.width, source.height)
+        if (size <= 0) return
+        val square = Bitmap.createBitmap(
+            source, (source.width - size) / 2, (source.height - size) / 2, size, size
+        )
+        val scaled = Bitmap.createScaledBitmap(square, 128, 128, true)
+        val stream = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.PNG, 100, stream)
+        val encoded = Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
+        mainHandler.post {
+            val account = accounts.firstOrNull { it.id == accountId } ?: return@post
+            if (account.avatarBase64 != encoded) {
+                account.avatarBase64 = encoded
+                saveAccounts()
+                refreshRail()
+            }
+        }
     }
 
     companion object {
@@ -584,17 +1024,63 @@ class MainActivity : Activity() {
         private const val REQUEST_FILE = 1001
         private const val REQUEST_MEDIA = 1002
 
-        // Sign-in providers that must stay inside the account WebView so the
-        // session cookie lands in the right profile.
-        private val AUTH_HOSTS = setOf(
-            "accounts.google.com",
-            "login.microsoftonline.com",
-            "appleid.apple.com",
-            "auth.openai.com",
-            "accountscenter.facebook.com",
-            "www.facebook.com",
-            "auth.meta.com"
-        )
-        private val AUTH_SUFFIXES = listOf(".auth0.com", ".okta.com")
+        // Simplified port of the desktop avatar detector (v4 evidence rules).
+        private val AVATAR_SCRIPT = """
+            (() => {
+              const bad = /logo|favicon|emoji|sticker|badge|space-icon|game-icon|github|octocat/i;
+              const candidates = [];
+              const consider = (el, src) => {
+                if (!src || bad.test(src)) return;
+                const r = el.getBoundingClientRect();
+                if (r.width < 20 || r.width > 96 || r.height < 20 || r.height > 96) return;
+                if (Math.abs(r.width - r.height) > r.width * 0.35) return;
+                if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) return;
+                let ancestorText = '';
+                let node = el;
+                for (let i = 0; i < 6 && node; i++) {
+                  ancestorText += ' ' + (node.className || '') + ' ' +
+                    (node.getAttribute && (node.getAttribute('aria-label') || '')) + ' ' +
+                    (node.getAttribute && (node.getAttribute('data-testid') || ''));
+                  node = node.parentElement;
+                }
+                if (/message|conversation|chat-bubble|markdown|prose/i.test(ancestorText)) return;
+                if (el.closest && el.closest('[class*="message"],[class*="conversation"],[role="article"],[role="log"]')) return;
+                const text = (src + ' ' + (el.alt || '') + ' ' + ancestorText).toLowerCase();
+                if (bad.test(text)) return;
+                const accountContext = /profile|account|settings|personal|个人|账户|账号|设置|我的/.test(text);
+                const knownHost = /googleusercontent|fbcdn|gravatar|cloudfront|amazonaws/.test(text);
+                const avatarPath = ['/avatar/','/profile/','/photo/','/user/','/avatars/','/profiles/','/picture/']
+                  .some(p => src.toLowerCase().includes(p));
+                if (!accountContext && !knownHost && !avatarPath) return;
+                let score = 0;
+                if (accountContext) score += 70;
+                if (knownHost) score += 60;
+                if (avatarPath) score += 45;
+                if (/avatar|profile|headshot|user[-_ ]?(photo|picture|image)/.test(text)) score += 40;
+                if (r.left < innerWidth * 0.25 || r.top < 100 || r.bottom > innerHeight - 130) score += 25;
+                else score -= 30;
+                candidates.push({ el, src, score });
+              };
+              document.querySelectorAll('img').forEach(img => consider(img, img.currentSrc || img.src));
+              document.querySelectorAll('*').forEach(el => {
+                const bg = getComputedStyle(el).backgroundImage || '';
+                const m = bg.match(/url\(["']?(https:[^"')]+)["']?\)/);
+                if (m) consider(el, m[1]);
+              });
+              candidates.sort((a, b) => b.score - a.score);
+              const best = candidates[0];
+              if (!best || best.score < 60) return JSON.stringify({ url: '' });
+              if (best.el.tagName === 'IMG') {
+                try {
+                  const c = document.createElement('canvas');
+                  c.width = 128; c.height = 128;
+                  c.getContext('2d').drawImage(best.el, 0, 0, 128, 128);
+                  return JSON.stringify({ url: c.toDataURL('image/png') });
+                } catch (e) { /* cross-origin: fall back to URL download */ }
+              }
+              return JSON.stringify({ url: best.src });
+            })()
+        """.trimIndent()
+
     }
 }

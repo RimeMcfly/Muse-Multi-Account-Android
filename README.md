@@ -23,11 +23,24 @@ one phone. It is the Android counterpart of
 - Back / forward / reload buttons; the system back key walks the page history
   first.
   后退 / 前进 / 刷新按钮；系统返回键先退网页历史。
+- Everything opens inside the app: muse.ai, sign-in redirects and links
+  all stay in the account page, never jumping to the system browser. Only
+  non-web links (phone numbers, mail, other apps) are handed to the system.
+  全部在软件页面里打开：muse.ai、登录跳转和链接都留在账号页面里，不会
+  跳系统浏览器。只有电话、邮件这类非网页链接才交系统处理。
 - Microphone and camera permissions are forwarded to the page (voice input
-  works), file upload is supported, external links open in the system
-  browser, and OAuth sign-in popups open in an in-app window.
-  麦克风、相机权限会转发给网页（语音输入可用），支持文件上传，外部链接跳
-  系统浏览器，OAuth 登录弹窗在应用内打开。
+  works) and file upload is supported.
+  麦克风、相机权限会转发给网页（语音输入可用），支持文件上传。
+- The rail shows each account's real Muse user avatar, refreshed from the
+  page; if it cannot be read, the initial letter is shown instead. A switch
+  in Settings chooses user avatar or initial letter.
+  左侧显示每个账号真实的 Muse 用户头像，从页面实时读取；抓不到时显示
+  首字母。设置里有开关可选显示用户头像还是首字母。
+- Phone control, like the desktop app: every account's Muse can see the
+  screen and tap / swipe / type through the same channel and token. See
+  "Phone control" below.
+  手机控制，和桌面版一样：每个账号的 Muse 都能通过同一条通道和同一份
+  令牌看屏幕、点按、滑动、输入。见下面「手机控制」。
 - Calm low-saturation gray-blue UI, dark mode follows the system.
   低饱和灰蓝界面，深色模式跟随系统。
 
@@ -55,6 +68,54 @@ Android 8.0（API 26）或更高版本。
 4. Long-press an avatar to rename or delete that account. Deleting an account
    also clears its sign-in data.
    长按头像可改名或删除账号，删除会同时清除该账号的登录数据。
+5. Tap "设置" (Settings) on the left rail for phone control and the avatar
+   switch; tap any avatar to go back to the conversation.
+   点左侧「设置」打开手机控制和头像开关；点任意头像回到对话。
+
+## Phone control / 手机控制
+
+The app runs a small MCP service on the phone (port 8765). With the control
+switch on and the accessibility service enabled, a Muse can read the screen
+and control taps, swipes and typing — the same tools as the desktop app.
+All accounts' Muses share one channel and one token.
+
+软件在手机上运行一个小的 MCP 服务（端口 8765）。打开操控开关并开启无障碍
+服务后，Muse 就能看屏幕、点按、滑动、输入——工具和桌面版一致。所有账号
+的 Muse 共用同一条通道和同一份令牌。
+
+Setup / 设置步骤：
+
+1. Open "设置" in the app and turn on "允许 Muse 操控" (allow Muse control).
+   打开软件里的「设置」，打开「允许 Muse 操控」。
+2. Tap "开启无障碍服务" and enable "Muse 多账号安卓版" in the system
+   accessibility settings. This is what lets Muse see and touch the screen;
+   password field values are never sent back.
+   点「开启无障碍服务」，在系统无障碍设置里打开「Muse 多账号安卓版」。
+   这是 Muse 看屏幕和操控的前提；密码框的内容不会回传。
+3. In Settings, copy the connection token and the address. Install Tailscale
+   on the phone, sign in with the same account as your other devices, and
+   use its 100.x address: `http://<address>:8765/mcp`. Without Tailscale,
+   use the phone's LAN address on the same Wi-Fi.
+   在设置里复制连接令牌和地址。手机装 Tailscale 并登录和你其他设备相同的
+   账号，用它的 100.x 地址：`http://<地址>:8765/mcp`。没装 Tailscale 时
+   用同一 Wi-Fi 下的局域网地址。
+4. Give the address and token to Muse. Keep the app open while Muse works;
+   if the system clears the app, reopening it restarts the service.
+   把地址和令牌给 Muse。Muse 干活时保持软件打开；软件被系统清掉后，
+   重新打开即可恢复服务。
+
+Safety / 安全：
+
+- Control is off by default. With the switch off, Muse can only look.
+  操控默认关。关掉时 Muse 只能看，不能动。
+- "每次操控前确认" asks you before every single action.
+  「每次操控前确认」会每一步先弹窗问你。
+- The red "立即急停" (emergency stop) button in Settings turns control off
+  immediately.
+  设置里的「立即急停」按钮按一下立刻关掉操控。
+- The token is the connection password; without it nobody can connect.
+  Replace it any time with "更换令牌".
+  令牌就是连接密码，没有它谁都连不上。随时可点「更换令牌」换掉。
 
 ## Known limitations / 已知限制
 
@@ -69,6 +130,13 @@ Android 8.0（API 26）或更高版本。
   设备的 WebView 不支持，应用会降级为单 Profile：所有账号共用一个 Muse
   登录，登一个账号其他账号也会变成同一个。更新 Android System WebView
   一般能解决。
+- Phone control needs the accessibility service, and screenshots need
+  Android 11 or newer. The service runs while the app process is alive, so
+  keep the app open (and exempt it from battery optimization if your phone
+  kills background apps aggressively).
+  手机控制需要开启无障碍服务，截图需要 Android 11 或更高版本。服务随软件
+  进程运行，使用时保持软件打开；如果手机杀后台很厉害，把本软件加入电池
+  优化白名单。
 - This is a WebView wrapper around muse.ai, not the official Muse app; page
   behavior follows the mobile web version.
   这是 muse.ai 的 WebView 套壳，不是 Muse 官方应用；页面表现以移动网页版
