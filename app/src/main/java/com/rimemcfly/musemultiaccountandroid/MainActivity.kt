@@ -105,19 +105,8 @@ class MainActivity : Activity() {
     private lateinit var settingsDot: View
     private var panelOpen = false
     private val mainHandler = Handler(Looper.getMainLooper())
-    /**
-     * One slow timer for everything page-derived (frame appearance +
-     * avatar), merged into a single JS evaluation. 15s is plenty: the
-     * frame follows an appearance change within a few seconds, and the
-     * page itself is never polled hard enough to cause jank. Page load
-     * and account switches sync immediately, outside this timer.
-     */
-    private val pageSync = object : Runnable {
-        override fun run() {
-            activeId?.let { syncPageState(it) }
-            mainHandler.postDelayed(this, 15_000)
-        }
-    }
+    // No periodic page polling at all: appearance + avatar sync only
+    // on page load and account switch, so the page is left alone.
     /** accountId -> hash of the last avatar source already stored. */
     private val lastAvatarSourceHash = mutableMapOf<String, Int>()
     /** accountId -> (avatar data hash, decoded bitmap) for the rail. */
@@ -181,7 +170,6 @@ class MainActivity : Activity() {
             ?: accounts.first().id
         switchTo(startId)
         preloadAllAccounts()
-        mainHandler.postDelayed(pageSync, 15_000)
     }
 
     /**
@@ -479,8 +467,8 @@ class MainActivity : Activity() {
     /**
      * Sync everything derived from the active account's page in ONE JS
      * evaluation: Muse appearance (frame follows it, same logic as the
-     * desktop app) and the user avatar. Called on page load, account
-     * switch, rotation, and by the slow 15s timer — never in a tight loop.
+     * desktop app) and the user avatar. Called only on page load and
+     * account switch — no timer ever polls the page.
      * An explicit Muse light/dark choice wins over the system; "system"
      * in Muse means follow Android.
      */
@@ -537,81 +525,6 @@ class MainActivity : Activity() {
             }
         }
     }
-
-    /**
-     * Make muse.ai lay out as a desktop page and keep its big dialogs
-     * (the in-page Settings sheet above all) one fixed size, fully on
-     * screen. Deliberately simple and static: injected once when a page
-     * finishes loading (and once per rotation, when the width changes).
-     * No MutationObserver, no interval, no per-dialog measuring — the
-     * previous version watched the whole document and re-measured
-     * dialogs on every chat-streaming mutation, which made the whole
-     * app stutter, and its auto height made Settings jump in size
-     * between sections.
-     *
-     * Viewport: force a desktop layout width, scaled to fit.
-     *  - At least 1280dp wide: already desktop width, scale 1.
-     *  - 600dp and up: width=1280, initial-scale = widthDp/1280.
-     *  - Under 600dp: width=1024 so text does not shrink to a quarter.
-     * Dialogs: every [role="dialog"] / [aria-modal="true"] gets the
-     * same fixed box — min(1000px, 96vw) x 92vh, centred, scrolling
-     * inside — so switching Settings sections never resizes it.
-     * alertdialogs and native <dialog> only get capped to the screen.
-     */
-    private fun injectPageFix(webView: WebView) {
-        val url = webView.url ?: return
-        if (!url.contains("muse.ai")) return
-        val density = resources.displayMetrics.density
-        val widthDp = if (webView.width > 0) {
-            webView.width / density
-        } else {
-            resources.displayMetrics.widthPixels / density - 76f
-        }
-        val viewport = when {
-            widthDp >= 1280f -> "width=device-width, initial-scale=1"
-            widthDp >= 600f ->
-                "width=1280, initial-scale=${widthDp / 1280f}, " +
-                    "maximum-scale=5, user-scalable=yes"
-            else ->
-                "width=1024, initial-scale=${widthDp / 1024f}, " +
-                    "maximum-scale=5, user-scalable=yes"
-        }
-        webView.evaluateJavascript(pageFixScript(viewport), null)
-    }
-
-    private fun pageFixScript(viewport: String): String = """
-        (() => {
-          let meta = document.querySelector('meta[name="viewport"]');
-          if (!meta) {
-            meta = document.createElement('meta');
-            meta.name = 'viewport';
-            (document.head || document.documentElement).appendChild(meta);
-          }
-          if (meta.getAttribute('content') !== '$viewport') {
-            meta.setAttribute('content', '$viewport');
-          }
-          const STYLE_ID = 'muse-multiaccount-dialog-fix';
-          let style = document.getElementById(STYLE_ID);
-          if (!style) {
-            style = document.createElement('style');
-            style.id = STYLE_ID;
-            (document.head || document.documentElement).appendChild(style);
-          }
-          style.textContent =
-            '[role="dialog"],[aria-modal="true"]{' +
-            'position:fixed!important;left:50%!important;top:50%!important;' +
-            'right:auto!important;bottom:auto!important;margin:0!important;' +
-            'transform:translate(-50%,-50%)!important;' +
-            'width:min(1000px,96vw)!important;height:92vh!important;' +
-            'max-width:96vw!important;max-height:92vh!important;' +
-            'overflow:auto!important;overscroll-behavior:contain!important;' +
-            'box-sizing:border-box!important}' +
-            '[role="alertdialog"],dialog{' +
-            'max-width:96vw!important;max-height:92vh!important;' +
-            'overflow:auto!important;overscroll-behavior:contain!important;' +
-            'box-sizing:border-box!important}';
-        })()
-    """.trimIndent()
 
     private fun buildUi() {
         val root = LinearLayout(this).apply {
@@ -967,7 +880,7 @@ class MainActivity : Activity() {
      */
     private fun preloadAllAccounts() {
         if (!multiProfileSupported) return
-        var delay = 700L
+        var delay = 1500L
         for (account in accounts) {
             if (webViews.containsKey(account.id)) continue
             val accountId = account.id
@@ -985,17 +898,18 @@ class MainActivity : Activity() {
                 )
                 placeAccountView(accountId, webView)
             }, delay)
-            delay += 700L
+            delay += 1500L
         }
     }
 
     /**
-     * Put one account view in front, or park it off-screen. Parked views
-     * stay VISIBLE and are never paused (multi-profile mode): the page
-     * keeps its live connection and timers, it just is not drawn, so
-     * switching back shows it exactly as it was. Cookie-jar mode parks
-     * with GONE + onPause instead, because its pages share one login
-     * and must not make requests as the wrong account.
+     * Put one account view in front, or park it. Parked views are
+     * INVISIBLE and never paused (multi-profile mode): the page keeps
+     * its live connection, it just is not drawn, so switching back
+     * shows it exactly as it was without background rendering cost.
+     * Cookie-jar mode parks with GONE + onPause instead, because its
+     * pages share one login and must not make requests as the wrong
+     * account.
      */
     private fun placeAccountView(id: String, webView: WebView) {
         if (id == activeId) {
@@ -1004,9 +918,11 @@ class MainActivity : Activity() {
             webView.onResume()
             webView.bringToFront()
         } else if (multiProfileSupported) {
-            webView.visibility = View.VISIBLE
-            webView.translationX =
-                if (container.width > 0) container.width.toFloat() else 10000f
+            // Online but not drawn: JS and the live connection keep
+            // running, rendering stops, so background accounts cost
+            // almost nothing and the visible page stays smooth.
+            webView.visibility = View.INVISIBLE
+            webView.translationX = 0f
         } else {
             webView.visibility = View.GONE
             webView.translationX = 0f
@@ -1244,7 +1160,7 @@ class MainActivity : Activity() {
             javaScriptEnabled = true
             domStorageEnabled = true
             databaseEnabled = true
-            mediaPlaybackRequiresUserGesture = false
+            mediaPlaybackRequiresUserGesture = true
             setSupportMultipleWindows(true)
             javaScriptCanOpenWindowsAutomatically = true
             builtInZoomControls = true
@@ -1252,9 +1168,11 @@ class MainActivity : Activity() {
             loadWithOverviewMode = true
             useWideViewPort = true
             textZoom = 100
-            // Desktop Chrome UA, same as the desktop app, so muse.ai
-            // serves the desktop page instead of the mobile one.
-            userAgentString = desktopUserAgent(userAgentString)
+            // Native page: keep the device's own mobile UA (only the
+            // WebView marker removed), so muse.ai serves its light
+            // mobile layout instead of the heavy desktop page scaled
+            // down to fit.
+            userAgentString = userAgentString.replace("; wv", "")
         }
         with(webView.settings) {
             // Muse has its own dark appearance; algorithmic darkening on
@@ -1262,9 +1180,8 @@ class MainActivity : Activity() {
             if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
                 WebSettingsCompat.setAlgorithmicDarkeningAllowed(this, false)
             }
-            // Safe Browsing can block/stall auth redirects in WebView.
-            if (android.os.Build.VERSION.SDK_INT >= 26) safeBrowsingEnabled = false
-            mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            offscreenPreRaster = false
             cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
             loadsImagesAutomatically = true
             blockNetworkLoads = false
@@ -1282,13 +1199,6 @@ class MainActivity : Activity() {
         webView.webChromeClient = AccountChromeClient()
         if (loadHome) webView.loadUrl(HOME_URL)
         return webView
-    }
-
-    private fun desktopUserAgent(defaultUa: String): String {
-        val version = Regex("Chrome/([0-9.]+)").find(defaultUa)?.groupValues?.get(1)
-            ?: "140.0.0.0"
-        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-            "(KHTML, like Gecko) Chrome/$version Safari/537.36"
     }
 
     /**
@@ -1518,7 +1428,6 @@ class MainActivity : Activity() {
             }
             if (showingError && !isPopup) setAccountLoading(accountId, false)
             if (!pageLoadFailed && url?.contains("muse.ai") == true) {
-                injectPageFix(view)
                 if (!isPopup) {
                     mainHandler.postDelayed({ syncPageState(accountId) }, 1500)
                 }
@@ -1764,11 +1673,8 @@ class MainActivity : Activity() {
             popup.settings.loadWithOverviewMode = true
             popup.settings.useWideViewPort = true
             popup.settings.textZoom = 100
-            if (android.os.Build.VERSION.SDK_INT >= 26) {
-                popup.settings.safeBrowsingEnabled = false
-            }
             popup.settings.mixedContentMode =
-                android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
             if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
                 WebSettingsCompat.setAlgorithmicDarkeningAllowed(
                     popup.settings, false
@@ -1965,7 +1871,6 @@ class MainActivity : Activity() {
         }
         activeId?.let { accountId ->
             mainHandler.postDelayed({
-                webViews[accountId]?.let { injectPageFix(it) }
                 if (ControlSettings.lastFrameThemeSource == "system" ||
                     ControlSettings.lastFrameTheme == null
                 ) {
@@ -2005,7 +1910,6 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        mainHandler.removeCallbacks(pageSync)
         for (webView in webViews.values) webView.destroy()
         webViews.clear()
         super.onDestroy()
